@@ -7,9 +7,11 @@ import { useUserPrefs } from '../../contexts/UserPrefsContext';
 import { nowInTZ, tzLocalToUTC, utcToLocalInput } from '../../lib/dateUtils';
 import { currencySymbol, formatMoney } from '../../lib/money';
 import { loadManualRates } from '../../lib/manualRates';
+import { RATES_LINK, useLiveRates, useRateInput, type RateInput } from '../../lib/liveRates';
+import { convertEntry, convertSplits, entryMoney, totalOf, transferMoney } from '../../lib/txMath';
 import { compressImage, mediaPath, removeImages, signedUrl, uploadImage } from '../../lib/media';
 import { markFresh } from '../../lib/fresh';
-import { Badge, Button, IconButton, SegmentedControl, cx, fieldCls, labelCls, useToast } from '../ui';
+import { Button, IconButton, SegmentedControl, cx, fieldCls, labelCls, useToast } from '../ui';
 import type { Database } from '../../lib/database.types';
 
 const popCls = 'absolute z-[80] w-full mt-1 bg-app border border-line-strong shadow-ds-md p-1 max-h-[260px] overflow-auto';
@@ -19,6 +21,44 @@ type Transaction = Database['public']['Tables']['transactions']['Row'];
 type Account = Database['public']['Tables']['accounts']['Row'];
 type Category = Database['public']['Tables']['categories']['Row'];
 type Payee = Database['public']['Tables']['payees']['Row'];
+
+/** Like formatMoney, but never hides paisa on currencies shown without decimals. */
+const exact = (n: number, cur: string) => formatMoney(n, cur, Number.isInteger(n) ? {} : { decimals: 2 });
+
+/* ─── Exchange rate for one entry: "1 USD = [122] BDT" ────────────────────── */
+export function RateField({ rate, label = 'Exchange rate' }: { rate: RateInput; label?: string }) {
+  return (
+    <div>
+      <label className={labelCls}>{label}</label>
+      <div className="flex items-center gap-2">
+        <span className="text-sm text-slate-100 whitespace-nowrap">1 {rate.left} =</span>
+        <div className="relative flex-1 min-w-0">
+          <input
+            type="number"
+            inputMode="decimal"
+            step="any"
+            min="0"
+            value={rate.text}
+            onChange={(e) => rate.set(e.target.value)}
+            placeholder={rate.placeholder}
+            aria-label={`${label}: 1 ${rate.left} in ${rate.right}`}
+            className={cx(fieldCls, 'pr-14 tabular-nums no-mask')}
+          />
+          <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs pointer-events-none">{rate.right}</span>
+        </div>
+      </div>
+      <p className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-x-2">
+        <span>{rate.note}</span>
+        {rate.credit && (
+          <a href={RATES_LINK.href} target="_blank" rel="noreferrer" className="underline hover:text-slate-100">{RATES_LINK.text}</a>
+        )}
+        {rate.edited && (
+          <button type="button" onClick={rate.reset} className="font-semibold text-blue-400">Use latest rate</button>
+        )}
+      </p>
+    </div>
+  );
+}
 
 /* ─── Generic Combobox (search + select) ─────────────────────────────────── */
 type ComboboxItem = { id: string; label: string; meta?: string };
@@ -256,14 +296,14 @@ export function TransactionFormModal({
 }: TransactionFormModalProps) {
   const { user } = useAuth();
 
-  const { timezone: profileTimezone } = useUserPrefs();
+  const { timezone: profileTimezone, defaultCurrency: base } = useUserPrefs();
   const defaultTimeZone = profileTimezone;
 
   /* ── Loaded data ── */
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [payees, setPayees] = useState<Payee[]>([]);
-  const [displayCurrency, setDisplayCurrency] = useState('USD');
+  const [enabledCurrencies, setEnabledCurrencies] = useState<string[]>([]);
 
   /* ── Form state ── */
   const blankForm = useCallback(() => ({
@@ -332,13 +372,33 @@ export function TransactionFormModal({
     return () => { window.removeEventListener('keydown', onKey); window.clearTimeout(t); };
   }, [isOpen, onClose, editingTransaction, editingTransfer]);
 
-  /* ── Exchange rate override ──
-   * Suggested rate comes from the user's own manual rates (Currencies page):
-   * rates[code] = "1 unit of `code` = this many units of the default
-   * currency" — exactly the pivot displayCurrency already is here, so no
-   * conversion is needed. `customRate` lets them override it per-transaction. */
-  const [customRate, setCustomRate] = useState('');
-  const manualRates = useMemo(() => loadManualRates(user?.id), [user]);
+  /* ── Currencies and rates ──
+   * `entryCurrency` is what the amount is typed in; '' follows the account.
+   * entryRate: typed ↔ account currency, or the two accounts of a transfer.
+   * baseRate:  account ↔ default currency, for reports, when entryRate
+   *            doesn't already cover it. */
+  const [entryCurrency, setEntryCurrency] = useState('');
+  const manualRates = useMemo(() => (isOpen ? loadManualRates(user?.id) : {}), [user?.id, isOpen]);
+  const market = useLiveRates(isOpen);
+
+  const acc = accounts.find((a) => a.id === formData.account_id);
+  const toAcc = accounts.find((a) => a.id === formData.to_account_id);
+  const isTransfer = formData.type === 'transfer';
+  // Archived accounts aren't loaded, so fall back to the entry's own currency.
+  const editedLegs = [editingTransaction, editingTransfer?.fromLeg, editingTransfer?.toLeg];
+  const currencyOf = (accountId: string) =>
+    accounts.find((a) => a.id === accountId)?.currency
+    || editedLegs.find((t) => t && t.account_id === accountId)?.currency
+    || base;
+  const accCurrency = currencyOf(formData.account_id);
+  const typedCurrency = isTransfer ? accCurrency : entryCurrency || accCurrency;
+  const targetCurrency = isTransfer && formData.to_account_id ? currencyOf(formData.to_account_id) : accCurrency;
+  const converts = typedCurrency !== targetCurrency;
+  const needsBase = accCurrency !== base && !(converts && (typedCurrency === base || targetCurrency === base));
+  const entryRate = useRateInput(typedCurrency, targetCurrency, base, manualRates, market);
+  const baseRate = useRateInput(accCurrency, base, base, manualRates, market);
+  const { load: loadEntryRate, reset: resetEntryRate } = entryRate;
+  const { load: loadBaseRate, reset: resetBaseRate } = baseRate;
 
   /* ── Load data when modal opens ── */
   const loadData = useCallback(async () => {
@@ -348,13 +408,13 @@ export function TransactionFormModal({
       supabase.from('accounts').select('*').eq('user_id', user.id).eq('is_active', true),
       supabase.from('categories').select('*').eq('user_id', user.id),
       supabase.from('payees').select('*').eq('user_id', user.id).order('name'),
-      supabase.from('profiles').select('default_currency').eq('id', user.id).single(),
+      supabase.from('profiles').select('enabled_currencies').eq('id', user.id).single(),
     ]);
 
     if (accRes.data) setAccounts(accRes.data);
     if (catRes.data) setCategories(catRes.data);
     if (payeesRes.data) setPayees(payeesRes.data);
-    setDisplayCurrency(profRes.data?.default_currency ?? 'USD');
+    setEnabledCurrencies((profRes.data?.enabled_currencies as string[] | null) ?? []);
   }, [user, isOpen]);
 
   useEffect(() => { loadData(); }, [loadData]);
@@ -363,8 +423,20 @@ export function TransactionFormModal({
   useEffect(() => {
     if (!isOpen) return;
 
+    setEntryCurrency('');
+    resetEntryRate();
+    resetBaseRate();
+    // A saved entry shows its own rate, never today's. With none saved the
+    // field starts empty (the latest rate is only a placeholder).
+    const loadSavedBaseRate = (t: Transaction) => {
+      if (t.currency === base) return;
+      loadBaseRate(base, t.currency, t.custom_rate_currency === base ? t.custom_rate : null);
+    };
+
     if (editingTransfer) {
-      const { fromLeg } = editingTransfer;
+      const { fromLeg, toLeg } = editingTransfer;
+      if (toLeg.entry_rate) loadEntryRate(fromLeg.currency, toLeg.currency, toLeg.entry_rate);
+      if (toLeg.entry_rate || fromLeg.currency === toLeg.currency) loadSavedBaseRate(fromLeg);
       setFormData({
         account_id: editingTransfer.fromLeg.account_id,
         to_account_id: editingTransfer.toLeg.account_id,
@@ -383,15 +455,20 @@ export function TransactionFormModal({
       setPayeeId(''); setPayeeInput('');
       setPayerId(''); setPayerInput('');
       setIsSplit(false); setSplits([]);
-      setCustomRate(fromLeg.custom_rate != null ? String(fromLeg.custom_rate) : '');
 
     } else if (editingTransaction) {
+      const { original_amount, original_currency, entry_rate } = editingTransaction;
+      if (original_currency && entry_rate) {
+        setEntryCurrency(original_currency);
+        loadEntryRate(original_currency, editingTransaction.currency, entry_rate);
+      }
+      loadSavedBaseRate(editingTransaction);
       setFormData({
         account_id: editingTransaction.account_id,
         to_account_id: '',
         category_id: editingTransaction.category_id || '',
         title: editingTransaction.title || '',
-        amount: editingTransaction.amount.toString(),
+        amount: String(original_currency && entry_rate ? original_amount ?? editingTransaction.amount : editingTransaction.amount),
         charge_amount: editingTransaction.charge_amount != null ? String(editingTransaction.charge_amount) : '',
         type: editingTransaction.type as 'income' | 'expense' | 'transfer',
         description: editingTransaction.description || '',
@@ -407,7 +484,6 @@ export function TransactionFormModal({
       if (editingTransaction.payer_id) {
         setPayerId(editingTransaction.payer_id);
       }
-      setCustomRate(editingTransaction.custom_rate != null ? String(editingTransaction.custom_rate) : '');
 
     } else {
       setFormData(blankForm());
@@ -417,16 +493,12 @@ export function TransactionFormModal({
       setPayerInput('');
       setIsSplit(false);
       setSplits([]);
-      setCustomRate('');
     }
     setDateTouched(false);
     setError(null);
     const src = editingTransfer?.fromLeg ?? editingTransaction;
-    setMoreOpen(!!src && (
-      Number(src.charge_amount ?? 0) > 0 || src.custom_rate != null ||
-      (!!src.timezone && src.timezone !== defaultTimeZone)
-    ));
-  }, [isOpen, editingTransaction, editingTransfer, blankForm, defaultTimeZone]);
+    setMoreOpen(!!src?.timezone && src.timezone !== defaultTimeZone);
+  }, [isOpen, editingTransaction, editingTransfer, blankForm, defaultTimeZone, base, loadEntryRate, resetEntryRate, loadBaseRate, resetBaseRate]);
 
   // When opening a NEW transaction form, ensure it shows "now" in the selected timezone
   useEffect(() => {
@@ -483,26 +555,65 @@ export function TransactionFormModal({
     return data?.id ?? null;
   };
 
+  /* ── Amounts (shared by the preview and saving) ── */
+  const amountNum = parseFloat(formData.amount) || 0;
+  const charge = parseFloat(formData.charge_amount) > 0 ? parseFloat(formData.charge_amount) : null;
+  const typedPerTarget = converts ? entryRate.per(typedCurrency, targetCurrency) : null;
+  const basePerAccount = needsBase ? baseRate.per(base, accCurrency) : null;
+  const moneyFor = (typed: number, lineCharge: number | null) => entryMoney({
+    typed, typedCurrency, currency: accCurrency, charge: lineCharge, entryRate: typedPerTarget, baseRate: basePerAccount, base,
+  });
+  const legs = transferMoney({
+    amount: amountNum, from: accCurrency, to: targetCurrency, charge, entryRate: typedPerTarget, baseRate: basePerAccount, base,
+  });
+  // Amount and rate untouched since it was saved: keep the saved result to the cent
+  // (a split line may carry its group's rounding).
+  const savedRow = isTransfer ? editingTransfer?.toLeg : editingTransaction;
+  const keptAmount = converts && entryRate.saved && savedRow?.original_currency === typedCurrency
+    && savedRow.currency === targetCurrency && Number(savedRow.original_amount) === amountNum ? Number(savedRow.amount) : null;
+  if (keptAmount != null) legs.in.amount = keptAmount;
+
+  // Lines with an amount; the charge goes once, on the first line paid from the main account.
+  const usedSplits = isSplit && !isTransfer ? splits.filter((s) => parseFloat(s.amount) > 0) : [];
+  const chargeLine = Math.max(0, usedSplits.findIndex((s) => !s.account_id || s.account_id === formData.account_id));
+  const splitTyped = usedSplits.map((s) => parseFloat(s.amount));
+  const splitAmounts = typedPerTarget ? convertSplits(splitTyped, typedPerTarget) : splitTyped;
+
+  /** In the account's currency: what leaves it, or what an income brings in. */
+  const accountAmount = isTransfer || !converts ? amountNum : keptAmount ?? (typedPerTarget ? convertEntry(amountNum, typedPerTarget) : 0);
+  const entryTotal = totalOf({ type: formData.type === 'income' ? 'income' : 'expense', amount: accountAmount, charge_amount: charge });
+
+  /** Why this can't be saved yet, or null. */
+  const problem = (): string | null => {
+    if (converts && !typedPerTarget) return 'Enter the exchange rate';
+    if (needsBase && baseRate.text.trim() !== '' && !basePerAccount) return 'Enter the exchange rate';
+    const saved = isTransfer ? [legs.in.amount] : isSplit && splits.length > 0 ? splitAmounts : [accountAmount];
+    if (converts && saved.some((n) => n <= 0)) return 'Too small to convert';
+    if (usedSplits.some((s) => currencyOf(s.account_id || formData.account_id) !== accCurrency)) {
+      return `All split lines must use ${accCurrency} accounts.`;
+    }
+    if (formData.type === 'income' && charge && charge >= (usedSplits.length ? splitAmounts[chargeLine] : saved[0])) {
+      return 'The charge is larger than the amount.';
+    }
+    return null;
+  };
+
   /* ── Submit ── */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
+    const blocked = problem();
+    if (blocked) {
+      setError(blocked);
+      if (blocked === 'Enter the exchange rate' && converts && typedPerTarget) setMoreOpen(true);
+      return;
+    }
     setSubmitting(true);
     setError(null);
     let savedIds: string[] = [];
 
     const resolvedPayeeId = formData.type === 'expense' ? await resolvePayee() : null;
     const resolvedPayerId = formData.type === 'income' ? await resolvePayer() : null;
-
-    // Helper to pick a sensible currency for a given account
-    const getCurrencyForAccount = (accountId: string | undefined | null) => {
-      if (!accountId) return displayCurrency || 'USD';
-      const acc = accounts.find((a) => a.id === accountId);
-      return acc?.currency || displayCurrency || 'USD';
-    };
-
-    const parsedCustomRate = customRate.trim() !== '' ? parseFloat(customRate) : null;
-    const parsedChargeAmount = formData.charge_amount.trim() !== '' ? parseFloat(formData.charge_amount) : null;
 
     // Convert the datetime-local string from the user's timezone to a proper UTC ISO string.
     // Without this, Postgres interprets the bare datetime as UTC, causing a day shift.
@@ -512,9 +623,8 @@ export function TransactionFormModal({
     );
 
     if (formData.type === 'transfer') {
-      const amount = parseFloat(formData.amount);
-      const fromAccount = accounts.find((a) => a.id === formData.account_id);
-      const toAccount = accounts.find((a) => a.id === formData.to_account_id);
+      const fromAccount = acc;
+      const toAccount = toAcc;
       const title = formData.title || 'Transfer';
 
       if (editingTransfer) {
@@ -522,26 +632,20 @@ export function TransactionFormModal({
         const [r1, r2] = await Promise.all([
           supabase.from('transactions').update({
             account_id: formData.account_id,
-            amount,
+            ...legs.out,
             title,
             description: `Account transfer${toAccount ? ` (to ${toAccount.name})` : ''}`,
             transaction_date: utcTransactionDate,
             timezone: formData.timezone,
-            currency: getCurrencyForAccount(formData.account_id),
-            custom_rate: parsedCustomRate,
-            charge_amount: parsedChargeAmount,
             notes: formData.notes || null,
           }).eq('id', editingTransfer.fromLeg.id),
           supabase.from('transactions').update({
             account_id: formData.to_account_id,
-            amount,
+            ...legs.in,
             title,
             description: `Account transfer${fromAccount ? ` (from ${fromAccount.name})` : ''}`,
             transaction_date: utcTransactionDate,
             timezone: formData.timezone,
-            currency: getCurrencyForAccount(formData.to_account_id),
-            custom_rate: parsedCustomRate,
-            charge_amount: parsedChargeAmount,
             notes: formData.notes || null,
           }).eq('id', editingTransfer.toLeg.id),
         ]);
@@ -559,15 +663,12 @@ export function TransactionFormModal({
             user_id: user.id,
             account_id: formData.account_id,
             category_id: null,
-            amount,
+            ...legs.out,
             type: 'expense',
             title,
             description: `Account transfer${toAccount ? ` (to ${toAccount.name})` : ''}`,
             transaction_date: utcTransactionDate,
             timezone: formData.timezone,
-            currency: getCurrencyForAccount(formData.account_id),
-            custom_rate: parsedCustomRate,
-            charge_amount: parsedChargeAmount,
             transfer_pair_id: transferPairId,
             notes: formData.notes || null,
           },
@@ -575,15 +676,12 @@ export function TransactionFormModal({
             user_id: user.id,
             account_id: formData.to_account_id,
             category_id: null,
-            amount,
+            ...legs.in,
             type: 'income',
             title,
             description: `Account transfer${fromAccount ? ` (from ${fromAccount.name})` : ''}`,
             transaction_date: utcTransactionDate,
             timezone: formData.timezone,
-            currency: getCurrencyForAccount(formData.to_account_id),
-            custom_rate: parsedCustomRate,
-            charge_amount: parsedChargeAmount,
             transfer_pair_id: transferPairId,
             notes: formData.notes || null,
           },
@@ -597,15 +695,14 @@ export function TransactionFormModal({
           if (acc?.type !== 'investment' || acc.current_value == null) return;
           await supabase.from('accounts').update({ current_value: Math.max(0, Number(acc.current_value) + delta) }).eq('id', acc.id);
         };
-        await Promise.all([bump(toAccount, amount), bump(fromAccount, -amount)]);
+        await Promise.all([bump(toAccount, legs.in.amount), bump(fromAccount, -legs.out.amount)]);
       }
 
     } else if (isSplit && splits.length > 0) {
       const mainTitle = formData.title || 'Split';
       const splitGroupId = crypto.randomUUID();
-      const payload = splits
-        .filter((s) => s.amount)
-        .map((s) => {
+      const payload = usedSplits
+        .map((s, i) => {
           const splitTitle = s.title?.trim();
           const title = splitTitle ? `${mainTitle}: ${splitTitle}` : mainTitle;
           const accountId = s.account_id || formData.account_id;
@@ -615,15 +712,13 @@ export function TransactionFormModal({
             category_id: s.category_id || null,
             payee_id: formData.type === 'expense' ? resolvedPayeeId : null,
             payer_id: formData.type === 'income' ? resolvedPayerId : null,
-            amount: parseFloat(s.amount),
+            ...moneyFor(splitTyped[i], i === chargeLine ? charge : null),
+            amount: splitAmounts[i],
             type: formData.type === 'income' ? 'income' as const : 'expense' as const,
             title,
             description: s.description || formData.description,
             transaction_date: utcTransactionDate,
             timezone: formData.timezone,
-            currency: getCurrencyForAccount(accountId),
-            custom_rate: parsedCustomRate,
-            charge_amount: parsedChargeAmount,
             notes: formData.notes || null,
             split_group_id: splitGroupId,
           };
@@ -640,7 +735,8 @@ export function TransactionFormModal({
         category_id: formData.category_id || null,
         payee_id: resolvedPayeeId,
         payer_id: resolvedPayerId,
-        amount: parseFloat(formData.amount),
+        ...moneyFor(amountNum, charge),
+        amount: accountAmount,
         type: formData.type,
         // Title is optional in the redesigned form: fall back to payee → category → type
         title: formData.title.trim()
@@ -650,9 +746,6 @@ export function TransactionFormModal({
         description: formData.description,
         transaction_date: utcTransactionDate,
         timezone: formData.timezone,
-        currency: getCurrencyForAccount(formData.account_id),
-        custom_rate: parsedCustomRate,
-        charge_amount: parsedChargeAmount,
         notes: formData.notes,
       };
 
@@ -688,12 +781,11 @@ export function TransactionFormModal({
     markFresh(savedIds);
 
     setSubmitting(false);
-    const cur = getCurrencyForAccount(formData.account_id);
     const catName = formData.type === 'transfer' ? '' : categories.find((c) => c.id === formData.category_id)?.name;
     const kindWord = formData.type === 'transfer' ? ' transfer' : '';
     const savedMsg = editingTransaction || editingTransfer
       ? 'Changes saved'
-      : `Saved · ${formatMoney(parseFloat(formData.amount) || 0, cur)}${catName ? ` · ${catName}` : kindWord}`;
+      : `Saved · ${exact(entryTotal, accCurrency)}${catName ? ` · ${catName}` : kindWord}`;
     setReceiptFile(null); setReceiptPreview(null); setReceiptRemoved(false); setExistingReceipt(null);
 
     if (keepOpen && !editingTransaction && !editingTransfer) {
@@ -729,16 +821,19 @@ export function TransactionFormModal({
 
   const isEditing = !!(editingTransaction || editingTransfer);
   const heading = editingTransfer ? 'Edit transfer' : editingTransaction ? 'Edit transaction' : 'New transaction';
-  const acc = accounts.find((a) => a.id === formData.account_id);
-  const accCurrency = acc?.currency || displayCurrency;
-  const foreign = !!acc?.currency && acc.currency !== displayCurrency;
-  const suggestedRate = foreign ? manualRates[accCurrency] ?? null : null;
-  const effectiveRate = customRate.trim() !== '' ? parseFloat(customRate) : suggestedRate;
-  const amountNum = parseFloat(formData.amount);
-  const convHint = foreign && effectiveRate && amountNum > 0
-    ? `≈ ${formatMoney(amountNum * effectiveRate, displayCurrency)}`
-    : foreign ? `${accCurrency} → ${displayCurrency}` : '';
-  const toAcc = accounts.find((a) => a.id === formData.to_account_id);
+  const currencyOptions = Array.from(new Set([accCurrency, base, ...enabledCurrencies, typedCurrency]));
+  const unconvertedTransfer = !!editingTransfer && converts && !editingTransfer.toLeg.entry_rate;
+
+  /** The result in plain words, once a charge or a conversion changes it. */
+  const summary = (() => {
+    if (!(amountNum > 0) || (!charge && !converts && !needsBase) || (converts && !typedPerTarget)) return '';
+    const name = acc?.name ?? 'this account';
+    const total = exact(entryTotal, accCurrency);
+    const parts = converts && charge ? ` (${exact(accountAmount, accCurrency)} ${formData.type === 'income' ? '−' : '+'} ${exact(charge, accCurrency)} charge)` : '';
+    const inBase = needsBase && basePerAccount ? ` · ≈ ${formatMoney(entryTotal * basePerAccount, base)}` : '';
+    if (isTransfer) return `Sends ${total}${toAcc ? ` · ${toAcc.name} receives ${exact(legs.in.amount, targetCurrency)}` : ''}${inBase}`;
+    return formData.type === 'income' ? `${name} receives ${total}${parts}${inBase}` : `Total ${total} from ${name}${parts}${inBase}`;
+  })();
   const splitMismatch = isSplit && !!formData.amount && Math.abs(splitTotal - Number(formData.amount)) > 0.001;
   const accountItems = accounts.map((a) => ({ id: a.id, label: a.name, meta: a.currency || a.type.replace('_', ' ') }));
 
@@ -800,7 +895,7 @@ export function TransactionFormModal({
         <div className="overflow-y-auto flex-1 min-h-0 p-5 flex flex-col gap-4">
           {/* Amount */}
           <div className={cx('flex items-baseline gap-2 pb-1.5 border-b-2', error && !formData.amount ? 'border-red-500' : 'border-slate-100')}>
-            <span className="text-[32px] font-extrabold text-slate-400 leading-none">{currencySymbol(accCurrency).trim()}</span>
+            <span className="text-[32px] font-extrabold text-slate-400 leading-none">{currencySymbol(typedCurrency).trim()}</span>
             <input
               ref={amountRef}
               required
@@ -814,8 +909,38 @@ export function TransactionFormModal({
               aria-label="Amount"
               className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[40px] font-extrabold tracking-[-0.02em] leading-tight text-slate-100 placeholder-slate-600 tabular-nums no-mask"
             />
-            {convHint && <span className="text-[13px] text-slate-400 tabular-nums whitespace-nowrap">{convHint}</span>}
+            {!isTransfer && currencyOptions.length > 1 && (
+              <select
+                value={typedCurrency}
+                onChange={(e) => setEntryCurrency(e.target.value === accCurrency ? '' : e.target.value)}
+                aria-label="Currency of the amount"
+                className="shrink-0 bg-app border border-line-strong h-9 px-2 text-sm font-semibold text-slate-100"
+              >
+                {currencyOptions.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            )}
           </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className={labelCls}>
+                Charge <span className="text-slate-400">{formData.type === 'income' ? '(taken from what you receive)' : '(added on top)'}</span>
+              </label>
+              <div className="relative">
+                <input type="number" inputMode="decimal" step="0.01" min="0" value={formData.charge_amount}
+                  onChange={(e) => setFormData((f) => ({ ...f, charge_amount: e.target.value }))}
+                  placeholder="0.00"
+                  aria-label={`Charge in ${accCurrency}`}
+                  className={cx(fieldCls, 'pr-14 tabular-nums no-mask')} />
+                <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs pointer-events-none">{currencySymbol(accCurrency).trim()}</span>
+              </div>
+            </div>
+            {converts ? <RateField rate={entryRate} /> : needsBase && <RateField rate={baseRate} />}
+          </div>
+          {unconvertedTransfer && (
+            <p className="text-xs text-red-400 -mt-1.5">This transfer was saved without converting. Check the rate, then save to correct it.</p>
+          )}
+          {summary && <p className="text-sm font-semibold text-slate-100 tabular-nums -mt-1" aria-live="polite">{summary}</p>}
 
           {formData.type !== 'transfer' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -895,10 +1020,6 @@ export function TransactionFormModal({
             </div>
           </div>
 
-          {formData.type === 'transfer' && toAcc && acc && toAcc.currency !== acc.currency && (
-            <p className="text-xs text-slate-400 -mt-1.5">Crossing currencies ({acc.currency} → {toAcc.currency}). Set a custom rate under More options if needed.</p>
-          )}
-
           <div>
             <label className={labelCls}>Note</label>
             <textarea value={formData.notes}
@@ -917,7 +1038,7 @@ export function TransactionFormModal({
               className="w-full flex items-center gap-2 h-10 text-left t-th hover:text-slate-100 transition-colors">
               <span className="flex-1">More options</span>
               <span className="normal-case tracking-normal font-normal text-xs text-slate-400 truncate">
-                {moreOpen ? '' : ['Charge', foreign && 'Rate', 'Timezone', formData.type !== 'transfer' && 'Split'].filter(Boolean).join(' · ')}
+                {moreOpen ? '' : [converts && needsBase && `${accCurrency} to ${base} rate`, 'Timezone', formData.type !== 'transfer' && 'Split'].filter(Boolean).join(' · ')}
               </span>
               <ChevronDown size={16} className={cx('transition-transform', moreOpen && 'rotate-180')} />
             </button>
@@ -925,13 +1046,6 @@ export function TransactionFormModal({
             {moreOpen && (
               <div className="flex flex-col gap-4 pt-2">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className={labelCls}>Charge <span className="text-slate-400">(deducted from balance)</span></label>
-                    <input type="number" inputMode="decimal" step="0.01" min="0" value={formData.charge_amount}
-                      onChange={(e) => setFormData((f) => ({ ...f, charge_amount: e.target.value }))}
-                      placeholder="0.00"
-                      className={cx(fieldCls, 'tabular-nums no-mask')} />
-                  </div>
                   <div>
                     <label className={labelCls}>Timezone</label>
                     <select value={formData.timezone}
@@ -970,59 +1084,8 @@ export function TransactionFormModal({
                   )}
                 </div>
 
-                {/* Exchange rate override — only when account currency ≠ default currency */}
-                {foreign && (() => {
-                  const convertedAmt = formData.amount && effectiveRate
-                    ? formatMoney(parseFloat(formData.amount) * effectiveRate, displayCurrency)
-                    : null;
-                  const convertedCharge = formData.charge_amount && effectiveRate
-                    ? formatMoney(parseFloat(formData.charge_amount) * effectiveRate, displayCurrency)
-                    : null;
-                  return (
-                    <div className="flex flex-col gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="t-th flex-1">Exchange rate · {accCurrency} → {displayCurrency}</span>
-                        {customRate.trim() !== '' && <Badge tone="outline">Manual override</Badge>}
-                      </div>
-                      <div className="flex items-end gap-2">
-                        <div className="flex-1">
-                          <label className={labelCls}>1 {accCurrency} =</label>
-                          <div className="relative">
-                            <input
-                              type="number"
-                              step="any"
-                              min="0"
-                              value={customRate}
-                              onChange={(e) => setCustomRate(e.target.value)}
-                              placeholder={suggestedRate != null ? suggestedRate.toFixed(6) : 'Enter rate'}
-                              className={cx(fieldCls, 'pr-14 tabular-nums no-mask')}
-                            />
-                            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs pointer-events-none">
-                              {displayCurrency}
-                            </span>
-                          </div>
-                        </div>
-                        {customRate.trim() !== '' && (
-                          <IconButton title="Use your manual rate" aria-label="Use your manual rate" onClick={() => setCustomRate('')}>
-                            <X size={14} />
-                          </IconButton>
-                        )}
-                      </div>
-                      {convertedAmt && (
-                        <p className="text-xs text-slate-400">
-                          ≈ <span className="text-slate-100 font-semibold tabular-nums">{convertedAmt}</span>
-                          {customRate.trim() !== '' ? ' (custom rate)' : suggestedRate != null ? ' (your manual rate)' : ''}
-                          {convertedCharge && <> · charge ≈ <span className="tabular-nums">{convertedCharge}</span></>}
-                        </p>
-                      )}
-                      {suggestedRate == null && customRate.trim() === '' && (
-                        <p className="text-xs text-red-400">
-                          No manual rate set for {accCurrency}/{displayCurrency}. Set one in Currencies, or enter a rate above.
-                        </p>
-                      )}
-                    </div>
-                  );
-                })()}
+                {/* Three currencies involved: reports still need account → default */}
+                {converts && needsBase && <RateField rate={baseRate} label={`${accCurrency} rate for reports`} />}
 
                 {/* Split */}
                 {formData.type !== 'transfer' && (
@@ -1125,7 +1188,7 @@ export function TransactionFormModal({
                         <Plus size={14} />Add line
                       </Button>
                       <span className={cx('text-[13px] font-semibold tabular-nums', splitMismatch ? 'text-red-400' : 'text-slate-300')}>
-                        {formatMoney(splitTotal, accCurrency)}{formData.amount && ` of ${formatMoney(Number(formData.amount), accCurrency)}`}
+                        {formatMoney(splitTotal, typedCurrency)}{formData.amount && ` of ${formatMoney(Number(formData.amount), typedCurrency)}`}
                         {splitMismatch && ' · doesn’t match'}
                       </span>
                     </div>

@@ -3,6 +3,7 @@ import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useUserPrefs } from '../../contexts/UserPrefsContext';
 import { convertManual, loadManualRates } from '../../lib/manualRates';
+import { totalIn } from '../../lib/txMath';
 import type { Database } from '../../lib/database.types';
 
 export type BudgetPeriodType = Database['public']['Tables']['budgets']['Row']['period_type'];
@@ -51,7 +52,7 @@ export function useBudgets(periodType: BudgetPeriodType = 'monthly') {
     const [cats, txns, budgetRows] = await Promise.all([
       supabase.from('categories').select('id, name, type').eq('user_id', user.id).order('name'),
       supabase.from('transactions')
-        .select('category_id, amount, currency, type, transfer_pair_id')
+        .select('category_id, amount, charge_amount, currency, custom_rate, custom_rate_currency, original_amount, original_currency, type, transfer_pair_id')
         .eq('user_id', user.id)
         .gte('transaction_date', from)
         .lt('transaction_date', until),
@@ -67,7 +68,7 @@ export function useBudgets(periodType: BudgetPeriodType = 'monthly') {
     const spent: Record<string, { v: number; n: number }> = {};
     (txns.data ?? []).forEach((t) => {
       if (t.transfer_pair_id || !t.category_id) return;
-      const v = convertManual(Number(t.amount), t.currency, defaultCurrency, defaultCurrency, rates);
+      const v = totalIn(t, defaultCurrency, rates);
       const e = (spent[t.category_id] ??= { v: 0, n: 0 });
       e.v += v; e.n += 1;
     });

@@ -3,19 +3,17 @@ import { useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
 import { useUserPrefs } from '../contexts/UserPrefsContext';
-import { convertManual, loadManualRates } from '../lib/manualRates';
+import { loadManualRates } from '../lib/manualRates';
+import { chargeIn, totalIn, type TxMoney } from '../lib/txMath';
 import { formatCompact, formatMoney } from '../lib/money';
 import { NetWorthChart } from '../components/plan/NetWorthChart';
 import { useMoneyPlan } from '../components/plan/useMoneyPlan';
 import { EmptyState, Kpi, KpiStrip, PageHeader, SegmentedControl, Skeleton, cx } from '../components/ui';
 
 type Range = '3' | '6' | '12';
-interface Txn {
+interface Txn extends TxMoney {
   id: string;
   title: string;
-  amount: number;
-  type: 'income' | 'expense';
-  currency: string;
   category_id: string | null;
   payee_id: string | null;
   payer_id: string | null;
@@ -25,7 +23,7 @@ interface Txn {
 }
 interface MonthPoint { key: string; label: string; full: string; income: number; spending: number }
 
-const TX_COLS = 'id, title, amount, type, currency, category_id, payee_id, payer_id, transfer_pair_id, is_adjustment, transaction_date';
+const TX_COLS = 'id, title, amount, charge_amount, type, currency, custom_rate, custom_rate_currency, original_amount, original_currency, category_id, payee_id, payer_id, transfer_pair_id, is_adjustment, transaction_date';
 const PAGE = 1000;
 
 const parseDate = (s: string) => (s.length === 10 ? new Date(`${s}T00:00:00`) : new Date(s));
@@ -88,7 +86,6 @@ export function Reports() {
   }, [load]);
 
   const rates = useMemo(() => loadManualRates(user?.id), [user?.id, ratesVer]); // eslint-disable-line react-hooks/exhaustive-deps
-  const conv = useCallback((amount: number, from: string) => convertManual(amount, from || cur, cur, cur, rates), [cur, rates]);
 
   const n = Number(range);
   const thisKey = monthKey(now);
@@ -96,7 +93,7 @@ export function Reports() {
   const monthName = now.toLocaleDateString('en-US', { month: 'long' });
   const lastMonthName = new Date(now.getFullYear(), now.getMonth() - 1, 1).toLocaleDateString('en-US', { month: 'long' });
 
-  /* ── Aggregations (transfer legs excluded everywhere) ─────────────────── */
+  /* ── Aggregations (of a transfer, only its charge counts) ─────────────────── */
   const data = useMemo(() => {
     const months: MonthPoint[] = [];
     for (let i = n - 1; i >= 0; i--) {
@@ -118,17 +115,19 @@ export function Reports() {
     const firstKey = months[0]?.key ?? thisKey;
 
     txns.forEach((t) => {
-      if (t.transfer_pair_id || t.is_adjustment) return;
+      if (t.is_adjustment) return;
+      const fee = !!t.transfer_pair_id;
+      if (fee && (t.type !== 'expense' || !t.charge_amount)) return;
       const k = monthKey(parseDate(t.transaction_date));
-      const v = conv(t.amount, t.currency);
+      const v = fee ? chargeIn(t, cur, rates) : totalIn(t, cur, rates);
       const m = byKey.get(k);
       if (m) { if (t.type === 'income') m.income += v; else if (t.type === 'expense') m.spending += v; }
       if (t.type !== 'expense' && t.type !== 'income') return;
       const kind = t.type;
-      const cat = t.category_id ?? '__none';
+      const cat = fee ? '__fees' : t.category_id ?? '__none';
       if (k === thisKey) catNow[kind].set(cat, (catNow[kind].get(cat) ?? 0) + v);
       else if (k === lastKey) catLast[kind].set(cat, (catLast[kind].get(cat) ?? 0) + v);
-      if (k >= firstKey) {
+      if (k >= firstKey && !fee) {
         const pid = kind === 'expense' ? t.payee_id : t.payer_id;
         const who = (pid && payeeNames[pid]) || (kind === 'expense' ? t.title?.trim() : '') || '';
         if (who) {
@@ -150,7 +149,7 @@ export function Reports() {
       const ids = new Set([...catNow[kind].keys(), ...catLast[kind].keys()]);
       const list = Array.from(ids).map((id) => {
         const nowV = catNow[kind].get(id) ?? 0, lastV = catLast[kind].get(id) ?? 0;
-        return { id, name: id === '__none' ? 'Uncategorized' : catNames[id] ?? 'Category', now: nowV, last: lastV, d: pctDelta(nowV, lastV) };
+        return { id, name: id === '__none' ? 'Uncategorized' : id === '__fees' ? 'Transfer fees' : catNames[id] ?? 'Category', now: nowV, last: lastV, d: pctDelta(nowV, lastV) };
       }).sort((a, b) => b.now - a.now || b.last - a.last).slice(0, 8);
       return { list, max: Math.max(1, ...list.map((c) => Math.max(c.now, c.last))) };
     };
@@ -160,7 +159,7 @@ export function Reports() {
     };
 
     return { months, sumI, sumO, cumNet, catSets: { expense: catList('expense'), income: catList('income') }, peopleSets: { pay: peopleList('pay'), paid: peopleList('paid') } };
-  }, [txns, conv, n, now, thisKey, lastKey, catNames, payeeNames]);
+  }, [txns, cur, rates, n, now, thisKey, lastKey, catNames, payeeNames]);
 
   const { months, sumI, sumO, cumNet, catSets, peopleSets } = data;
   const { list: cats, max: cmax } = catSets[catMode];

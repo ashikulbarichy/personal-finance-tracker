@@ -4,6 +4,7 @@ import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
 import { useUserPrefs } from '../contexts/UserPrefsContext';
 import { convertManual, loadManualRates } from '../lib/manualRates';
+import { amountIn, balanceDelta, type TxMoney } from '../lib/txMath';
 import { formatMoney } from '../lib/money';
 import { toISODate } from '../lib/recurring';
 import {
@@ -17,8 +18,8 @@ type Loan = Database['public']['Tables']['loans']['Row'] & { accounts: { currenc
 type Payment = Database['public']['Tables']['loan_payments']['Row'];
 type Valuation = Database['public']['Tables']['account_valuations']['Row'];
 type TaxPayment = Database['public']['Tables']['tax_payments']['Row'];
-type Tx = {
-  amount: number; charge_amount: number | null; type: 'income' | 'expense'; currency: string; account_id: string;
+type Tx = TxMoney & {
+  account_id: string;
   category_id: string | null; transfer_pair_id: string | null; loan_payment_id: string | null;
   is_adjustment: boolean; transaction_date: string;
 };
@@ -69,7 +70,7 @@ export function TaxSummary() {
       const all: Tx[] = [];
       for (let from = 0; ; from += PAGE) {
         const { data, error } = await supabase.from('transactions')
-          .select('amount, charge_amount, type, currency, account_id, category_id, transfer_pair_id, loan_payment_id, is_adjustment, transaction_date')
+          .select('amount, charge_amount, type, currency, custom_rate, custom_rate_currency, original_amount, original_currency, account_id, category_id, transfer_pair_id, loan_payment_id, is_adjustment, transaction_date')
           .eq('user_id', user.id).gte('transaction_date', start.toISOString())
           .order('transaction_date').range(from, from + PAGE - 1);
         if (error || !data) break;
@@ -130,7 +131,7 @@ export function TaxSummary() {
     txns.forEach((t) => {
       if (t.type !== 'income' || t.transfer_pair_id || t.loan_payment_id || t.is_adjustment || !inYear(t.transaction_date)) return;
       const k = t.category_id ? cats[t.category_id] ?? 'Other' : 'Uncategorized';
-      income.set(k, (income.get(k) ?? 0) + conv(t.amount, t.currency));
+      income.set(k, (income.get(k) ?? 0) + amountIn(t, cur, rates));
     });
     const incomeRows = Array.from(income.entries()).sort((a, b) => b[1] - a[1]);
     const totalIncome = incomeRows.reduce((s, [, v]) => s + v, 0);
@@ -141,7 +142,7 @@ export function TaxSummary() {
       if (t.type !== 'income' || !t.transfer_pair_id || !inYear(t.transaction_date)) return;
       const a = byId.get(t.account_id);
       if (!a || a.type !== 'investment' || !a.tax_rebate) return;
-      rebate.set(a.id, (rebate.get(a.id) ?? 0) + conv(t.amount, t.currency));
+      rebate.set(a.id, (rebate.get(a.id) ?? 0) + amountIn(t, cur, rates));
     });
     const rebateRows = Array.from(rebate.entries()).map(([id, v]) => ({ a: byId.get(id)!, v })).sort((x, y) => y.v - x.v);
     const totalRebate = rebateRows.reduce((s, x) => s + x.v, 0);
@@ -150,8 +151,7 @@ export function TaxSummary() {
     const later = new Map<string, number>(); // account → net change after asOf (own currency)
     txns.forEach((t) => {
       if (!after(t.transaction_date)) return;
-      const d = t.type === 'income' ? t.amount : -(t.amount + Number(t.charge_amount ?? 0));
-      later.set(t.account_id, (later.get(t.account_id) ?? 0) + d);
+      later.set(t.account_id, (later.get(t.account_id) ?? 0) + balanceDelta(t));
     });
     const existed = (created: string) => new Date(created) <= asOf;
     const balAt = (a: Account) => Number(a.balance) - (later.get(a.id) ?? 0);

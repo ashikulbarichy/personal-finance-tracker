@@ -3,7 +3,11 @@ import { ArrowUpDown, Delete } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useUserPrefs } from '../../contexts/UserPrefsContext';
-import { convertManual, loadManualRates } from '../../lib/manualRates';
+import { loadManualRates } from '../../lib/manualRates';
+import { latestRate, useLiveRates, useRateInput } from '../../lib/liveRates';
+import { entryMoney, transferMoney } from '../../lib/txMath';
+import { formatMoney } from '../../lib/money';
+import { RateField } from '../transactions/TransactionFormModal';
 import { cx, haptic, SegmentedControl, useToast } from '../ui';
 import { markFresh } from '../../lib/fresh';
 
@@ -65,6 +69,19 @@ export function MobileAddSheet({
   const cur = from?.currency ?? defaultCurrency;
   const value = parseFloat(amount) || 0;
 
+  /* Transfers between currencies: an editable rate, pre-filled with the latest. */
+  const manualRates = useMemo(() => (open ? loadManualRates(user?.id) : {}), [user?.id, open]);
+  const market = useLiveRates(open);
+  const toCur = to?.currency ?? cur;
+  const crossing = type === 'transfer' && cur !== toCur;
+  const rate = useRateInput(cur, toCur, defaultCurrency, manualRates, market);
+  const { reset: resetRate } = rate;
+  useEffect(() => { if (open) resetRate(); }, [open, resetRate]);
+  const perTo = crossing ? rate.per(cur, toCur) : null;
+  // Saved with the entry so reports keep using today's rate for it.
+  const baseRate = cur === defaultCurrency ? null : latestRate(cur, defaultCurrency, defaultCurrency, manualRates, market.live)?.rate ?? null;
+  const legs = transferMoney({ amount: value, from: cur, to: toCur, charge: null, entryRate: perTo, baseRate, base: defaultCurrency });
+
   const shownAmount = useMemo(() => {
     const [i, d] = amount.split('.');
     const int = Number(i || 0).toLocaleString('en-US');
@@ -82,16 +99,6 @@ export function MobileAddSheet({
     });
   };
 
-  const convHint = (() => {
-    if (type !== 'transfer' || !from || !to || from.currency === to.currency) return '';
-    const rates = loadManualRates(user?.id);
-    const out = convertManual(value || 1, from.currency, to.currency, defaultCurrency, rates);
-    const rate = out / (value || 1);
-    return value
-      ? `Arrives as ≈ ${symFor(to.currency)}${out.toLocaleString('en-US', { maximumFractionDigits: 2 })} at ${rate.toFixed(4)}`
-      : `Converted at your manual rate (${rate.toFixed(4)})`;
-  })();
-
   const resolvePayee = async (): Promise<string | null> => {
     if (!user || !payee.trim()) return null;
     const hit = payees.find((p) => p.name.toLowerCase() === payee.trim().toLowerCase());
@@ -103,20 +110,19 @@ export function MobileAddSheet({
   const save = async () => {
     if (!user || !from || value <= 0) return;
     if (type === 'transfer' && (!to || to.id === from.id)) { setErr('Pick two different accounts'); return; }
+    if (crossing && !perTo) { setErr('Enter the exchange rate'); return; }
+    if (crossing && legs.in.amount <= 0) { setErr('Too small to convert'); return; }
     setSaving(true);
     const date = new Date().toISOString();
     let error: { message: string } | null = null;
     let ids: string[] = [];
     if (type === 'transfer' && to) {
       const pair = crypto.randomUUID();
-      const rate = from.currency !== to.currency
-        ? convertManual(1, from.currency, to.currency, defaultCurrency, loadManualRates(user.id))
-        : null;
-      const base = { user_id: user.id, category_id: null, amount: value, title: 'Transfer', transaction_date: date, timezone, custom_rate: rate, transfer_pair_id: pair };
+      const base = { user_id: user.id, category_id: null, title: 'Transfer', transaction_date: date, timezone, transfer_pair_id: pair };
       let inserted: { id: string }[] | null;
       ({ data: inserted, error } = await supabase.from('transactions').insert([
-        { ...base, account_id: from.id, type: 'expense' as const, currency: from.currency, description: `Account transfer (to ${to.name})` },
-        { ...base, account_id: to.id, type: 'income' as const, currency: to.currency, description: `Account transfer (from ${from.name})` },
+        { ...base, ...legs.out, account_id: from.id, type: 'expense' as const, description: `Account transfer (to ${to.name})` },
+        { ...base, ...legs.in, account_id: to.id, type: 'income' as const, description: `Account transfer (from ${from.name})` },
       ]).select('id'));
       ids = (inserted ?? []).map((r) => r.id);
     } else {
@@ -129,12 +135,11 @@ export function MobileAddSheet({
         category_id: catId || null,
         payee_id: type === 'expense' ? pid : null,
         payer_id: type === 'income' ? pid : null,
-        amount: value,
+        ...entryMoney({ typed: value, typedCurrency: cur, currency: cur, charge: null, entryRate: null, baseRate, base: defaultCurrency }),
         type: type === 'income' ? 'income' as const : 'expense' as const,
         title: payee.trim() || cat?.name || (type === 'income' ? 'Income' : 'Expense'),
         transaction_date: date,
         timezone,
-        currency: from.currency,
       }).select('id'));
       ids = (inserted ?? []).map((r) => r.id);
     }
@@ -230,7 +235,14 @@ export function MobileAddSheet({
                     className={cx(chip(acct2 === a.id), a.id === acct && 'opacity-35')}>{a.name}</button>
                 ))}
               </div>
-              <div className="px-5 pt-2.5 text-[13px] text-slate-300 min-h-[28px]">{convHint}</div>
+              {crossing && (
+                <div className="px-5 pt-3 flex flex-col gap-1.5">
+                  <RateField rate={rate} />
+                  {value > 0 && perTo && (
+                    <p className="text-[13px] font-semibold text-slate-100 tabular-nums">Arrives as {formatMoney(legs.in.amount, toCur, { decimals: 2 })}</p>
+                  )}
+                </div>
+              )}
             </>
           )}
           {err && <div className="px-5 pt-2 text-xs font-semibold text-red-400">{err}</div>}

@@ -9,6 +9,7 @@ import {
 } from '../components/ui';
 import { formatMoney } from '../lib/money';
 import { convertManual, loadManualRates } from '../lib/manualRates';
+import { totalIn, type TxMoney } from '../lib/txMath';
 
 interface Payee {
   id: string;
@@ -25,12 +26,9 @@ interface PayeeStats {
   usualCategory: string | null;
 }
 
-type TxnRow = {
+type TxnRow = TxMoney & {
   payee_id: string | null;
   payer_id: string | null;
-  amount: number;
-  currency: string;
-  type: 'income' | 'expense';
   transaction_date: string;
   category_id: string | null;
 };
@@ -58,7 +56,7 @@ export function Payees() {
       supabase.from('payees').select('*').eq('user_id', user.id).order('name'),
       supabase
         .from('transactions')
-        .select('payee_id, payer_id, amount, currency, type, transaction_date, category_id')
+        .select('payee_id, payer_id, amount, charge_amount, currency, custom_rate, custom_rate_currency, original_amount, original_currency, type, transaction_date, category_id')
         .eq('user_id', user.id)
         .or('payee_id.not.is.null,payer_id.not.is.null'),
       supabase.from('categories').select('id, name').eq('user_id', user.id),
@@ -75,7 +73,7 @@ export function Payees() {
       const pid = t.type === 'income' ? (t.payer_id ?? t.payee_id) : (t.payee_id ?? t.payer_id);
       if (!pid) return;
       const e = (acc[pid] ??= { paid: 0, received: 0, count: 0, last: null, usualCategory: null, cats: {} });
-      const v = convertManual(Number(t.amount), t.currency, defaultCurrency, defaultCurrency, rates);
+      const v = totalIn(t, defaultCurrency, rates);
       if (t.type === 'income') e.received += v; else e.paid += v;
       e.count += 1;
       if (!e.last || t.transaction_date > e.last) e.last = t.transaction_date;

@@ -26,6 +26,7 @@ import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useUserPrefs } from '../../contexts/UserPrefsContext';
 import { convertManual, loadManualRates } from '../../lib/manualRates';
+import { amountIn, chargeIn, totalIn, type TxMoney } from '../../lib/txMath';
 import type { Database } from '../../lib/database.types';
 
 type Account = Database['public']['Tables']['accounts']['Row'];
@@ -36,8 +37,8 @@ export type Snapshot = Database['public']['Tables']['net_worth_snapshots']['Row'
 /* Several screens use this hook at once; remember the last snapshot written
  * per user+month so the same value isn't upserted repeatedly. */
 const lastSnapshot = new Map<string, string>();
-type Tx = {
-  amount: number; type: 'income' | 'expense'; currency: string; account_id: string;
+type Tx = TxMoney & {
+  account_id: string;
   transfer_pair_id: string | null; loan_payment_id: string | null; is_adjustment: boolean; transaction_date: string;
 };
 
@@ -76,7 +77,7 @@ export function useMoneyPlan() {
       supabase.from('loans').select('*, accounts(currency)').eq('user_id', user.id),
       supabase.from('loan_payments').select('*').eq('user_id', user.id).gte('payment_date', from.toISOString()),
       supabase.from('transactions')
-        .select('amount, type, currency, account_id, transfer_pair_id, loan_payment_id, is_adjustment, transaction_date')
+        .select('amount, charge_amount, type, currency, custom_rate, custom_rate_currency, original_amount, original_currency, account_id, transfer_pair_id, loan_payment_id, is_adjustment, transaction_date')
         .eq('user_id', user.id).gte('transaction_date', new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString()),
       supabase.from('profiles').select('*').eq('id', user.id).maybeSingle(),
       supabase.from('net_worth_snapshots').select('*').eq('user_id', user.id)
@@ -148,18 +149,19 @@ export function useMoneyPlan() {
       let income = 0, spending = 0, toSavings = 0;
       txns.forEach((t) => {
         if (!inMonth(t.transaction_date, dy, dm)) return;
-        const v = conv(t.amount, t.currency);
         if (t.transfer_pair_id) {
+          if (t.type === 'expense') spending += chargeIn(t, cur, rates); // the rest is still yours
           // Money arriving in a savings/investment account from an everyday one.
           const dest = byId.get(t.account_id);
           if (t.type === 'income' && dest && SAVING_TYPES.has(dest.type)) {
             const src = pairs.get(t.transfer_pair_id)?.find((x) => x !== t);
             const srcAcc = src ? byId.get(src.account_id) : undefined;
-            if (!srcAcc || !SAVING_TYPES.has(srcAcc.type)) toSavings += v;
+            if (!srcAcc || !SAVING_TYPES.has(srcAcc.type)) toSavings += amountIn(t, cur, rates);
           }
           return;
         }
         if (t.loan_payment_id || t.is_adjustment) return;
+        const v = totalIn(t, cur, rates);
         if (t.type === 'income') income += v; else spending += v;
       });
       const loanOf = new Map(loans.map((l) => [l.id, l]));

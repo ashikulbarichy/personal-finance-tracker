@@ -8,6 +8,7 @@ import { useUserPrefs } from '../contexts/UserPrefsContext';
 import { usePrivacy } from '../contexts/PrivacyContext';
 import { convertManual, loadManualRates } from '../lib/manualRates';
 import { formatCompact, formatMoney } from '../lib/money';
+import { chargeIn, totalIn, totalOf, type TxMoney } from '../lib/txMath';
 import { daysLeftInMonth, monthProgress } from '../lib/dateUtils';
 import { useBudgets } from '../components/budgets/useBudgets';
 import { BudgetList } from '../components/budgets/BudgetList';
@@ -30,12 +31,9 @@ function useIsPhone() {
 
 /* ── Types ───────────────────────────────────────────────────────────────── */
 interface Account { id: string; name: string; type: string; balance: number; currency: string }
-interface Txn {
+interface Txn extends TxMoney {
   id: string;
   title: string;
-  amount: number;
-  type: 'income' | 'expense';
-  currency: string;
   category_id: string | null;
   account_id: string;
   payee_id: string | null;
@@ -107,10 +105,10 @@ export function Dashboard() {
     const [accRes, txRes, recentRes, recRes, catRes, payRes] = await Promise.all([
       supabase.from('accounts').select('id, name, type, balance, currency').eq('user_id', user.id).eq('is_active', true).order('name'),
       supabase.from('transactions')
-        .select('id, title, amount, type, currency, category_id, account_id, payee_id, transfer_pair_id, is_adjustment, transaction_date')
+        .select('id, title, amount, charge_amount, type, currency, custom_rate, custom_rate_currency, original_amount, original_currency, category_id, account_id, payee_id, transfer_pair_id, is_adjustment, transaction_date')
         .eq('user_id', user.id).gte('transaction_date', lastMonthStart),
       supabase.from('transactions')
-        .select('id, title, amount, type, currency, category_id, account_id, payee_id, transfer_pair_id, is_adjustment, transaction_date')
+        .select('id, title, amount, charge_amount, type, currency, custom_rate, custom_rate_currency, original_amount, original_currency, category_id, account_id, payee_id, transfer_pair_id, is_adjustment, transaction_date')
         .eq('user_id', user.id).order('transaction_date', { ascending: false }).limit(7),
       supabase.from('recurring_transactions').select('id, name, amount, type, next_date, account_id')
         .eq('user_id', user.id).eq('is_active', true).order('next_date', { ascending: true }).limit(3),
@@ -150,13 +148,15 @@ export function Dashboard() {
     const lastDaily = Array(daysInLast).fill(0) as number[];
     let income = 0, lastIncome = 0, uncat = 0;
     txns.forEach((t) => {
-      if (t.transfer_pair_id || t.is_adjustment) return; // adjustments aren't income/spending
+      if (t.is_adjustment) return; // adjustments aren't income/spending
+      // Of a transfer, only the charge is spent.
+      if (t.transfer_pair_id && (t.type !== 'expense' || !t.charge_amount)) return;
       const d = parseDate(t.transaction_date);
-      const v = conv(t.amount, t.currency);
+      const v = t.transfer_pair_id ? chargeIn(t, cur, rates) : totalIn(t, cur, rates);
       const thisMonth = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
       const lastMonth = d.getFullYear() === lastMonthDate.getFullYear() && d.getMonth() === lastMonthDate.getMonth();
       if (t.type === 'expense') {
-        if (thisMonth) { curDaily[d.getDate() - 1] += v; if (!t.category_id) uncat += 1; }
+        if (thisMonth) { curDaily[d.getDate() - 1] += v; if (!t.category_id && !t.transfer_pair_id) uncat += 1; }
         else if (lastMonth) lastDaily[d.getDate() - 1] += v;
       } else if (t.type === 'income') {
         if (thisMonth) income += v;
@@ -170,7 +170,7 @@ export function Dashboard() {
     const lastSame = lastCum[Math.min(todayIdx, lastCum.length - 1)] ?? 0;
     const delta = lastSame > 0 ? Math.round((spent / lastSame - 1) * 100) : null;
     return { curCum, lastCum, spent, lastSame, delta, income, lastIncome, uncat };
-  }, [txns, conv, now, daysInMonth, daysInLast, todayIdx]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [txns, cur, rates, now, daysInMonth, daysInLast, todayIdx]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const balances = useMemo(() => {
     const groups = new Map<string, { cur: string; total: number; rows: Account[] }>();
@@ -226,7 +226,15 @@ export function Dashboard() {
   const txTitle = (t: Txn) => (t.payee_id && payeeNames[t.payee_id]) || t.title || 'Transaction';
   const txCat = (t: Txn) => (t.transfer_pair_id ? 'Transfer' : t.category_id ? catNames[t.category_id] ?? 'Category' : 'Uncategorized');
   const txUncat = (t: Txn) => !t.transfer_pair_id && !t.category_id;
-  const txAmt = (t: Txn) => formatMoney(t.type === 'income' ? t.amount : -t.amount, t.currency || cur, { sign: true });
+  const txAmt = (t: Txn) => formatMoney(t.type === 'income' ? totalOf(t) : -totalOf(t), t.currency || cur, { sign: true });
+  const txCharge = (t: Txn) => {
+    const c = Number(t.charge_amount ?? 0);
+    return c > 0 && (
+      <span className="block text-[11px] font-normal text-slate-400">
+        incl. {formatMoney(c, t.currency || cur, Number.isInteger(c) ? {} : { decimals: 2 })} charge
+      </span>
+    );
+  };
   const shortDate = (s: string) => parseDate(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   const openTx = (t: Txn) => navigate(`/transactions?q=${encodeURIComponent(txTitle(t))}`);
 
@@ -407,7 +415,7 @@ export function Dashboard() {
                   <span className="text-sm font-semibold text-slate-100 truncate">{txTitle(t)}</span>
                   <span className={cx('text-xs truncate', txUncat(t) ? 'text-red-400' : 'text-slate-400')}>{txCat(t)} · {acctById[t.account_id]?.name ?? 'Account'}</span>
                 </div>
-                <span className={cx('text-sm tabular-nums text-right text-slate-100', t.type === 'income' && !t.transfer_pair_id ? 'font-extrabold' : 'font-medium')}>{txAmt(t)}</span>
+                <span className={cx('text-sm tabular-nums text-right text-slate-100', t.type === 'income' && !t.transfer_pair_id ? 'font-extrabold' : 'font-medium')}>{txAmt(t)}{txCharge(t)}</span>
                 <span className="text-xs text-slate-400 text-right">{shortDate(t.transaction_date)}</span>
               </div>
             ))}</div>}
@@ -577,7 +585,7 @@ export function Dashboard() {
                 <span className="text-[15px] font-semibold text-slate-100 truncate">{txTitle(t)}</span>
                 <span className={cx('text-xs truncate', txUncat(t) ? 'text-red-400' : 'text-slate-400')}>{txCat(t)} · {shortDate(t.transaction_date)}</span>
               </div>
-              <span className={cx('text-[15px] tabular-nums text-slate-100', t.type === 'income' && !t.transfer_pair_id ? 'font-extrabold' : 'font-medium')}>{txAmt(t)}</span>
+              <span className={cx('text-[15px] tabular-nums text-right text-slate-100', t.type === 'income' && !t.transfer_pair_id ? 'font-extrabold' : 'font-medium')}>{txAmt(t)}{txCharge(t)}</span>
             </div>
           ))}</div>}
         </div>

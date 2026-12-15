@@ -13,7 +13,8 @@ import type { Database } from '../lib/database.types';
 import { TransactionFormModal } from '../components/transactions/TransactionFormModal';
 import { Avatar, Button, Drawer, EmptyState, IconButton, PageHeader, SearchInput, Skeleton, Tabs, cx, fieldCls, labelCls, useToast } from '../components/ui';
 import { formatMoney } from '../lib/money';
-import { convertManual, loadManualRates } from '../lib/manualRates';
+import { loadManualRates } from '../lib/manualRates';
+import { chargeIn, reportRate, totalIn, totalOf } from '../lib/txMath';
 
 type Tx = Database['public']['Tables']['transactions']['Row'];
 type TxInsert = Database['public']['Tables']['transactions']['Insert'];
@@ -31,7 +32,7 @@ interface Item {
   tx: Tx; // the only leg, or the "from" (expense) leg of a transfer
   toLeg?: Tx;
   date: string;
-  amount: number;
+  amount: number; // including any charge
   currency: string;
   payee: string;
   sub: string;
@@ -60,6 +61,13 @@ const amountText = (it: Pick<Item, 'kind' | 'amount' | 'currency'>) =>
     : it.kind === 'income'
       ? formatMoney(it.amount, it.currency, { sign: true })
       : formatMoney(it.amount, it.currency);
+
+/** "incl. ৳15 charge", with paisa only when there are some. */
+const chargeText = (charge: number, cur: string) =>
+  formatMoney(charge, cur, Number.isInteger(charge) ? {} : { decimals: 2 });
+/** A rate as "1 USD = 122 BDT", stronger currency first. `rate` = units of `b` per 1 `a`. */
+const rateText = (a: string, b: string, rate: number) =>
+  (rate >= 1 ? `1 ${a} = ${Number(rate.toPrecision(8))} ${b}` : `1 ${b} = ${Number((1 / rate).toPrecision(8))} ${a}`);
 
 export function Transactions() {
   const { user } = useAuth();
@@ -117,10 +125,11 @@ export function Transactions() {
   }, [loadData]);
 
   const rates = useMemo(() => loadManualRates(user?.id), [user?.id, rawTx]); // eslint-disable-line react-hooks/exhaustive-deps
-  const toDefault = useCallback(
-    (amt: number, cur: string) => convertManual(amt, cur, defaultCurrency, defaultCurrency, rates),
-    [defaultCurrency, rates],
-  );
+  /** Effect on income/spending in the default currency. A transfer only costs its charge. */
+  const flowOf = useCallback((it: Item) => {
+    if (it.kind === 'income') return totalIn(it.tx, defaultCurrency, rates);
+    return it.kind === 'expense' ? -totalIn(it.tx, defaultCurrency, rates) : -chargeIn(it.tx, defaultCurrency, rates);
+  }, [defaultCurrency, rates]);
 
   /* ── Dates in the user's timezone ── */
   const tz = useMemo(() => {
@@ -168,7 +177,7 @@ export function Transactions() {
       const accountName = accMap.get(t.account_id)?.name ?? '—';
       const rec = recByName.get((t.title || '').trim().toLowerCase()) ?? (pName ? recByName.get(pName.trim().toLowerCase()) : undefined);
       out.push({
-        key: t.id, kind: t.type, tx: t, date: t.transaction_date, amount: Number(t.amount), currency: t.currency,
+        key: t.id, kind: t.type, tx: t, date: t.transaction_date, amount: totalOf(t), currency: t.currency,
         payee, sub, categoryId: cat ? cat.id : null, categoryName: t.is_adjustment ? 'Balance adjustment' : cat?.name ?? 'Uncategorized', accountName,
         recurring: rec && (rec.account_id === t.account_id || !rec.account_id) ? rec : undefined,
         haystack: [payee, sub, t.title, t.description, t.notes, cat?.name, accountName].filter(Boolean).join(' ').toLowerCase(),
@@ -182,7 +191,7 @@ export function Transactions() {
       const b = accMap.get(to.account_id)?.name ?? '—';
       const payee = from.title || 'Transfer';
       out.push({
-        key: from.id, kind: 'transfer', tx: from, toLeg: to, date: from.transaction_date, amount: Number(from.amount), currency: from.currency,
+        key: from.id, kind: 'transfer', tx: from, toLeg: to, date: from.transaction_date, amount: totalOf(from), currency: from.currency,
         payee, sub: from.notes || `${a} → ${b}`, categoryId: null, categoryName: 'Transfer', accountName: a, toAccountName: b,
         haystack: [payee, from.notes, a, b, 'transfer'].filter(Boolean).join(' ').toLowerCase(),
       });
@@ -247,11 +256,11 @@ export function Transactions() {
   const totals = useMemo(() => {
     let out = 0, inn = 0;
     for (const it of filtered) {
-      if (it.kind === 'expense') out += toDefault(it.amount, it.currency);
-      else if (it.kind === 'income') inn += toDefault(it.amount, it.currency);
+      if (it.kind === 'income') inn += flowOf(it);
+      else out -= flowOf(it);
     }
     return { out, inn };
-  }, [filtered, toDefault]);
+  }, [filtered, flowOf]);
 
   const anyFilter = !!(q || typeF || catF || acctF || dateF);
   const clearFilters = (all = false) => {
@@ -384,12 +393,16 @@ export function Transactions() {
       const s = String(v ?? '');
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
-    const head = ['Date', 'Type', 'Payee', 'Title', 'Category', 'Account', 'To account', 'Amount', 'Currency', 'Charge', 'Note'];
-    const lines = filtered.map((it) => [
+    const head = ['Date', 'Type', 'Payee', 'Title', 'Category', 'Account', 'To account', 'Amount', 'Charge', 'Total', 'Currency', 'Original amount', 'Original currency', 'Rate', 'Note'];
+    const lines = filtered.map((it) => {
+      const conv = it.toLeg ?? it.tx; // a transfer keeps its conversion on the receiving leg
+      const sign = it.kind === 'expense' ? -1 : 1;
+      return [
       dayKey(it.date), kindLabel(it.kind), it.payee, it.tx.title ?? '', it.kind === 'transfer' ? '' : it.categoryId ? it.categoryName : '',
-      it.accountName, it.toAccountName ?? '', it.kind === 'expense' ? -it.amount : it.amount, it.currency,
-      Number(it.tx.charge_amount ?? 0) || '', it.tx.notes || it.tx.description || '',
-    ].map(esc).join(','));
+      it.accountName, it.toAccountName ?? '', sign * Number(it.tx.amount), Number(it.tx.charge_amount ?? 0) || '', sign * it.amount, it.currency,
+      conv.original_amount ?? '', conv.original_currency ?? '', conv.entry_rate ?? conv.custom_rate ?? '', it.tx.notes || it.tx.description || '',
+      ].map(esc).join(',');
+    });
     const blob = new Blob([[head.join(','), ...lines].join('\n')], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -474,11 +487,10 @@ export function Transactions() {
       let grp = g[g.length - 1];
       if (!grp || grp.key !== k) { grp = { key: k, rows: [], net: 0 }; g.push(grp); }
       grp.rows.push(it);
-      if (it.kind === 'income') grp.net += toDefault(it.amount, it.currency);
-      else if (it.kind === 'expense') grp.net -= toDefault(it.amount, it.currency);
+      grp.net += flowOf(it);
     }
     return g;
-  }, [visible, dayKey, toDefault]);
+  }, [visible, dayKey, flowOf]);
 
   const phoneChip = typeF === 'expense' && view === 'all' ? 'expense' : (typeF === 'income' || view === 'income') ? 'income' : view === 'uncat' && !typeF ? 'uncat' : !typeF && view === 'all' ? 'all' : null;
   const setPhoneChip = (c: 'all' | 'expense' | 'income' | 'uncat') =>
@@ -652,7 +664,7 @@ export function Transactions() {
                   </span>
                   <span className="text-right pr-3 flex flex-col items-end leading-tight">
                     <span className={cx('text-sm tabular-nums text-slate-100 whitespace-nowrap', it.kind === 'income' ? 'font-extrabold' : 'font-normal')}>{amountText(it)}</span>
-                    {charge > 0 && <span className="text-[11px] text-slate-400 tabular-nums">+{formatMoney(charge, it.currency)} fee</span>}
+                    {charge > 0 && <span className="text-[11px] text-slate-400 tabular-nums">incl. {chargeText(charge, it.currency)} charge</span>}
                   </span>
                 </div>
               );
@@ -756,8 +768,11 @@ export function Transactions() {
                       {it.kind === 'transfer' ? `${it.accountName} → ${it.toAccountName}` : `${it.categoryName} · ${it.accountName}`}
                     </span>
                   </div>
-                  <span className={cx('text-[15px] tabular-nums text-slate-100 whitespace-nowrap', it.kind === 'income' ? 'font-extrabold' : 'font-normal')}>
+                  <span className={cx('text-[15px] tabular-nums text-slate-100 whitespace-nowrap flex flex-col items-end leading-tight', it.kind === 'income' ? 'font-extrabold' : 'font-normal')}>
                     {amountText(it)}
+                    {Number(it.tx.charge_amount ?? 0) > 0 && (
+                      <span className="text-[11px] font-normal text-slate-400">incl. {chargeText(Number(it.tx.charge_amount), it.currency)} charge</span>
+                    )}
                   </span>
                 </SwipeRow>
               ))}
@@ -836,8 +851,8 @@ export function Transactions() {
             it={openItem}
             longDate={longDate(openItem.date)}
             defaultCurrency={defaultCurrency}
-            converted={openItem.currency !== defaultCurrency ? toDefault(openItem.amount, openItem.currency) : null}
-            hasRate={openItem.currency === defaultCurrency || !!rates[openItem.currency]}
+            converted={openItem.currency !== defaultCurrency ? totalIn(openItem.tx, defaultCurrency, rates) : null}
+            hasRate={reportRate(openItem.tx, defaultCurrency, rates) != null}
             accountCurrency={accounts.find((a) => a.id === openItem.tx.account_id)?.currency}
             expenseCats={expenseCats}
             incomeCats={incomeCats}
@@ -882,6 +897,7 @@ function DetailBody({
   useEffect(() => { setNote(it.tx.notes ?? ''); }, [it.tx.notes]);
   const cats = it.kind === 'income' ? incomeCats : expenseCats;
   const others = it.kind === 'income' ? expenseCats : incomeCats;
+  const conv = it.toLeg ?? it.tx; // a transfer keeps its conversion on the receiving leg
   const charge = Number(it.tx.charge_amount ?? 0);
   const row = (label: ReactNode, value: ReactNode, cls?: string) => (
     <div className={cx('grid grid-cols-[110px_minmax(0,1fr)] items-center gap-3 py-3 row-rule text-sm', cls)}>
@@ -937,8 +953,13 @@ function DetailBody({
             ? <span className="tabular-nums">{formatMoney(it.kind === 'expense' ? -converted : converted, defaultCurrency, { sign: it.kind === 'income' })}</span>
             : <span className="text-slate-400">No rate set for {it.currency}</span>,
         )}
-        {charge > 0 && row('Charge', <span className="tabular-nums">{formatMoney(charge, it.currency)}</span>)}
-        {it.tx.custom_rate != null && row('Custom rate', <span className="tabular-nums">1 {it.currency} = {it.tx.custom_rate}</span>)}
+        {it.toLeg && row('Received', <span className="tabular-nums">{formatMoney(Number(it.toLeg.amount), it.toLeg.currency)}</span>)}
+        {charge > 0 && row('Amount', <span className="tabular-nums">{formatMoney(Number(it.tx.amount), it.currency)}</span>)}
+        {charge > 0 && row('Charge', <span className="tabular-nums">{chargeText(charge, it.currency)}</span>)}
+        {it.tx.original_amount != null && it.tx.original_currency && row('Original amount', <span className="tabular-nums">{formatMoney(Number(it.tx.original_amount), it.tx.original_currency)}</span>)}
+        {conv.entry_rate != null && conv.original_currency
+          ? row('Rate', <span className="tabular-nums">{rateText(conv.currency, conv.original_currency, Number(conv.entry_rate))}</span>)
+          : it.tx.custom_rate != null && it.tx.custom_rate_currency && row('Rate', <span className="tabular-nums">{rateText(it.currency, it.tx.custom_rate_currency, Number(it.tx.custom_rate))}</span>)}
         {it.tx.description && it.tx.description !== it.payee && row('Description', <span className="text-slate-300">{it.tx.description}</span>)}
       </div>
 

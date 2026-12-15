@@ -282,6 +282,10 @@ export interface Database {
           currency: string
           custom_rate: number | null
           charge_amount: number | null
+          original_amount: number | null
+          original_currency: string | null
+          entry_rate: number | null
+          custom_rate_currency: string | null
           title: string
           description: string | null
           transaction_date: string
@@ -307,6 +311,10 @@ export interface Database {
           currency?: string
           custom_rate?: number | null
           charge_amount?: number | null
+          original_amount?: number | null
+          original_currency?: string | null
+          entry_rate?: number | null
+          custom_rate_currency?: string | null
           title: string
           description?: string | null
           transaction_date?: string
@@ -332,6 +340,10 @@ export interface Database {
           currency?: string
           custom_rate?: number | null
           charge_amount?: number | null
+          original_amount?: number | null
+          original_currency?: string | null
+          entry_rate?: number | null
+          custom_rate_currency?: string | null
           title?: string
           description?: string | null
           transaction_date?: string

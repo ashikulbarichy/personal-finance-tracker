@@ -7,6 +7,7 @@ import type { Database } from '../lib/database.types';
 import { ChevronLeft, Scale } from 'lucide-react';
 import { Button, PageHeader, KpiStrip, Kpi, SectionTitle, EmptyState, Skeleton, cx } from '../components/ui';
 import { formatMoney } from '../lib/money';
+import { balanceDelta, totalOf } from '../lib/txMath';
 import { ACCOUNT_TYPE_LABEL } from './Accounts';
 import { AdjustBalanceModal } from '../components/accounts/AdjustBalanceModal';
 
@@ -88,11 +89,7 @@ export function AccountDetails() {
 
     let running = 0;
     const history = transactions.map((tx, index) => {
-      const charge = Number(tx.charge_amount ?? 0);
-      const delta = tx.type === 'income'
-        ? (Number(tx.amount) - charge)
-        : (-Number(tx.amount) - charge);
-      running += delta;
+      running += balanceDelta(tx);
       return { index, value: running };
     });
 
@@ -107,8 +104,8 @@ export function AccountDetails() {
     for (const t of transactions) {
       const d = new Date(t.transaction_date);
       if (d.getFullYear() !== now.getFullYear() || d.getMonth() !== now.getMonth()) continue;
-      if (t.type === 'income') { inSum += Number(t.amount); inN++; }
-      else { outSum += Number(t.amount); outN++; }
+      if (t.type === 'income') { inSum += totalOf(t); inN++; }
+      else { outSum += totalOf(t); outN++; }
     }
     return { monthIn: inSum, monthOut: outSum, monthInCount: inN, monthOutCount: outN };
   }, [transactions]);
@@ -251,10 +248,10 @@ export function AccountDetails() {
             <span className="flex flex-col items-end">
               <span className={cx('text-[15px] tabular-nums text-slate-100', income ? 'font-extrabold' : 'font-normal')}>
                 {income ? '+' : '−'}
-                {formatMoney(Number(tx.amount), txCur)}
+                {formatMoney(totalOf(tx), txCur)}
               </span>
               {charge > 0 && (
-                <span className="text-[11px] text-slate-400 tabular-nums">charge {formatMoney(charge, txCur)}</span>
+                <span className="text-[11px] text-slate-400 tabular-nums">incl. {formatMoney(charge, txCur, Number.isInteger(charge) ? {} : { decimals: 2 })} charge</span>
               )}
             </span>
           );

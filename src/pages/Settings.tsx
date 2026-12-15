@@ -8,6 +8,7 @@ import { usePrivacy } from '../contexts/PrivacyContext';
 import { useTheme, type ThemeMode } from '../contexts/ThemeContext';
 import { AlertCircle, Check, ChevronRight, Download, Eye, EyeOff, RefreshCw } from 'lucide-react';
 import { TIMEZONE_OPTIONS } from '../lib/dateUtils';
+import { totalOf, type TxMoney } from '../lib/txMath';
 import { canInstall, isStandalone, onInstallAvailability, promptInstall } from '../lib/pwa';
 import { ProfilePhoto } from '../components/settings/ProfilePhoto';
 import { AppLockSetting } from '../components/lock/AppLockSetting';
@@ -211,7 +212,7 @@ export function SettingsPage() {
     for (let from = 0; ; from += page) {
       const { data, error } = await supabase
         .from('transactions')
-        .select('transaction_date, title, type, amount, currency, description, notes, accounts(name), categories(name)')
+        .select('transaction_date, title, type, amount, charge_amount, currency, original_amount, original_currency, entry_rate, custom_rate, description, notes, accounts(name), categories(name)')
         .eq('user_id', user.id)
         .order('transaction_date', { ascending: false })
         .range(from, from + page - 1);
@@ -219,12 +220,13 @@ export function SettingsPage() {
       rows.push(...((data ?? []) as unknown as Record<string, unknown>[]));
       if (!data || data.length < page) break;
     }
-    const header = ['Date', 'Title', 'Type', 'Amount', 'Currency', 'Account', 'Category', 'Description', 'Notes'];
+    const header = ['Date', 'Title', 'Type', 'Amount', 'Charge', 'Total', 'Currency', 'Original amount', 'Original currency', 'Rate', 'Account', 'Category', 'Description', 'Notes'];
     const lines = rows.map((r) => {
       const acct = r.accounts as { name?: string } | null;
       const cat = r.categories as { name?: string } | null;
       return [
-        r.transaction_date, r.title, r.type, r.amount, r.currency,
+        r.transaction_date, r.title, r.type, r.amount, r.charge_amount, totalOf(r as unknown as TxMoney), r.currency,
+        r.original_amount, r.original_currency, r.entry_rate ?? r.custom_rate,
         acct?.name ?? '', cat?.name ?? '', r.description, r.notes,
       ].map(csvCell).join(',');
     });

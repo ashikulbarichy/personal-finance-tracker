@@ -8,12 +8,15 @@ import { useUserPrefs } from '../contexts/UserPrefsContext';
 import { usePrivacy } from '../contexts/PrivacyContext';
 import { convertManual, loadManualRates } from '../lib/manualRates';
 import { formatCompact, formatMoney } from '../lib/money';
+import { emiMoney } from '../lib/emi';
+import { emiLabel } from '../lib/emiMath';
 import { chargeIn, totalIn, totalOf, type TxMoney } from '../lib/txMath';
 import { daysLeftInMonth, monthProgress } from '../lib/dateUtils';
 import { useBudgets } from '../components/budgets/useBudgets';
 import { BudgetList } from '../components/budgets/BudgetList';
 import { AnimatedNumber, Avatar, Button, EmptyState, Kpi, KpiStrip, SectionTitle, Skeleton, cx } from '../components/ui';
 import { NotificationBell } from '../components/notifications/NotificationPanel';
+import { useEmiPlans } from '../components/emi/useEmiPlans';
 import { MoneyPlanCard } from '../components/plan/MoneyPlanCard';
 
 /** True below the md breakpoint — Home renders the money plan in one layout only. */
@@ -76,6 +79,7 @@ export function Dashboard() {
   const { hidden, toggle } = usePrivacy();
   const navigate = useNavigate();
   const budgets = useBudgets();
+  const emi = useEmiPlans();
 
   const [loading, setLoading] = useState(true);
   const isPhone = useIsPhone();
@@ -238,20 +242,32 @@ export function Dashboard() {
   const shortDate = (s: string) => parseDate(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   const openTx = (t: Txn) => navigate(`/transactions?q=${encodeURIComponent(txTitle(t))}`);
 
-  const upcoming = recurring.map((r) => {
-    const d = parseDate(r.next_date);
-    const a = acctById[r.account_id];
-    return {
-      id: r.id,
-      day: String(d.getDate()),
-      mon: d.toLocaleDateString('en-US', { month: 'short' }),
-      name: r.name,
-      when: inDays(d, now),
-      acctName: a?.name ?? '',
-      amount: formatMoney(r.type === 'income' ? r.amount : -r.amount, a?.currency || cur, { sign: true }),
-      income: r.type === 'income',
-    };
+  /** The next three, recurring items and EMI payments together. */
+  const upcoming = [
+    ...recurring.map((r) => {
+      const a = acctById[r.account_id];
+      return {
+        id: r.id, date: r.next_date.slice(0, 10), name: r.name,
+        acctName: a?.name ?? '',
+        amount: formatMoney(r.type === 'income' ? r.amount : -r.amount, a?.currency || cur, { sign: true }),
+        income: r.type === 'income',
+      };
+    }),
+    ...emi.plans.flatMap((p) => (p.status.next ? [{
+      id: p.id, date: p.status.next.due, name: `${p.name} · ${emiLabel(p.status.next.number, p.months)}`,
+      acctName: p.card?.name ?? '',
+      amount: emiMoney(-p.status.next.amount, p.currency, true),
+      income: false,
+    }] : [])),
+  ].sort((a, b) => a.date.localeCompare(b.date)).slice(0, 3).map((u) => {
+    const d = parseDate(u.date);
+    return { ...u, day: String(d.getDate()), mon: d.toLocaleDateString('en-US', { month: 'short' }), when: inDays(d, now) };
   });
+  const emiError = emi.error && (
+    <p className="text-xs text-red-400 py-2" role="alert">
+      Couldn’t load your EMI plans. <button type="button" onClick={emi.reload} className="underline font-semibold">Retry</button>
+    </p>
+  );
 
   const eyebrowWeb = now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
   const eyebrowPhone = now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'short' });
@@ -425,6 +441,7 @@ export function Dashboard() {
             {/* Coming up */}
             <div>
               <SectionTitle action="Recurring" onAction={() => navigate('/recurring')}>Coming up</SectionTitle>
+              {emiError}
               {upcoming.length === 0 ? (
                 <p className="text-sm text-slate-400 py-3 row-rule">Nothing scheduled. Add recurring bills or income to see them here.</p>
               ) : upcoming.map((u) => (
@@ -553,6 +570,7 @@ export function Dashboard() {
             <span className="text-[17px] font-extrabold text-slate-100">Coming up</span>
             <button type="button" onClick={() => navigate('/recurring')} className="text-sm font-semibold text-blue-400 py-2">Recurring</button>
           </div>
+          {emiError}
           {upcoming.length === 0 ? (
             <p className="text-sm text-slate-400 py-3">Nothing scheduled.</p>
           ) : upcoming.map((u) => (

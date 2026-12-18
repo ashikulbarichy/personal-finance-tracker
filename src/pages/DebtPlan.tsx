@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { CreditCard, Flag, Landmark, PartyPopper } from 'lucide-react';
+import { CalendarClock, CreditCard, Flag, Landmark, PartyPopper } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
 import { formatMoney } from '../lib/money';
@@ -41,6 +41,7 @@ export function DebtPlan() {
 
   const openPay = (d: Debt) => {
     if (d.kind === 'card') { setCardPay(d); return; }
+    if (d.kind === 'emi') { navigate(`${d.href}?pay=1`); return; }
     setForm({ amount: '', from: accounts.find((a) => a.type !== 'investment' && a.type !== 'credit_card')?.id ?? '', date: toISODate(new Date()) });
     setPaying(d);
   };
@@ -87,6 +88,13 @@ export function DebtPlan() {
         title="Debt-free plan"
         description="Smallest debt first — each one you close frees money for the next"
       />
+
+      {p.emiError && (
+        <div className="flex flex-wrap items-center gap-3 text-sm text-red-400" role="alert">
+          <span>Couldn’t load your EMI plans, so these figures may leave them out: {p.emiError}</span>
+          <Button variant="secondary" size="sm" onClick={p.reload}>Retry</Button>
+        </div>
+      )}
 
       {p.debts.length === 0 && p.paidOff === 0 ? (
         <EmptyState
@@ -135,7 +143,7 @@ export function DebtPlan() {
           <section className="rule-t stagger">
             {p.debts.map((d, i) => {
               const pct = d.original > 0 ? Math.min(100, ((d.original - d.balance) / d.original) * 100) : 0;
-              const Icon = d.kind === 'card' ? CreditCard : Landmark;
+              const Icon = d.kind === 'card' ? CreditCard : d.kind === 'emi' ? CalendarClock : Landmark;
               return (
                 <div key={d.id} className={cx('grid grid-cols-[28px_minmax(0,1fr)_auto] md:grid-cols-[28px_minmax(0,1fr)_200px_auto] gap-3 md:gap-5 items-center py-3.5 row-rule', i === 0 && 'bg-blue-500/[0.05] -mx-2 px-2')}>
                   <span className="text-xs font-extrabold text-slate-400 tabular-nums no-mask">{String(i + 1).padStart(2, '0')}</span>
@@ -152,7 +160,7 @@ export function DebtPlan() {
                   </button>
                   <div className="hidden md:flex flex-col gap-1">
                     <Progress value={pct} tone="accent" height={6} />
-                    <span className="text-[11px] text-slate-400 tabular-nums">{d.kind === 'loan' ? `${Math.round(pct)}% of ${formatMoney(d.original, cur)} repaid` : 'Card balance'}</span>
+                    <span className="text-[11px] text-slate-400 tabular-nums">{d.kind !== 'card' ? `${Math.round(pct)}% of ${formatMoney(d.original, cur)} repaid` : 'Card balance'}</span>
                   </div>
                   <div className="flex flex-col items-end gap-1.5">
                     <span className="text-[15px] font-extrabold tabular-nums text-slate-100">{formatMoney(d.balance, cur)}</span>

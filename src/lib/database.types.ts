@@ -277,6 +277,8 @@ export interface Database {
           transfer_pair_id: string | null
           split_group_id: string | null
           loan_payment_id: string | null
+          emi_plan_id: string | null
+          emi_number: number | null
           amount: number
           type: 'income' | 'expense'
           currency: string
@@ -306,6 +308,8 @@ export interface Database {
           transfer_pair_id?: string | null
           split_group_id?: string | null
           loan_payment_id?: string | null
+          emi_plan_id?: string | null
+          emi_number?: number | null
           amount: number
           type: 'income' | 'expense'
           currency?: string
@@ -335,6 +339,8 @@ export interface Database {
           transfer_pair_id?: string | null
           split_group_id?: string | null
           loan_payment_id?: string | null
+          emi_plan_id?: string | null
+          emi_number?: number | null
           amount?: number
           type?: 'income' | 'expense'
           currency?: string
@@ -388,6 +394,92 @@ export interface Database {
             columns: ['loan_payment_id']
             isOneToOne: false
             referencedRelation: 'loan_payments'
+            referencedColumns: ['id']
+          },
+          {
+            foreignKeyName: 'transactions_emi_plan_id_fkey'
+            columns: ['emi_plan_id']
+            isOneToOne: false
+            referencedRelation: 'emi_plans'
+            referencedColumns: ['id']
+          },
+        ]
+      }
+      emi_plans: {
+        Row: {
+          id: string
+          user_id: string
+          account_id: string | null
+          category_id: string | null
+          payee_id: string | null
+          name: string
+          currency: string
+          total_amount: number
+          months: number
+          cash_price: number | null
+          purchased_on: string
+          first_due_date: string
+          paid_before: number
+          closed_at: string | null
+          created_at: string
+          updated_at: string
+        }
+        Insert: {
+          id?: string
+          user_id: string
+          account_id?: string | null
+          category_id?: string | null
+          payee_id?: string | null
+          name: string
+          currency: string
+          total_amount: number
+          months: number
+          cash_price?: number | null
+          purchased_on?: string
+          first_due_date: string
+          paid_before?: number
+          closed_at?: string | null
+          created_at?: string
+          updated_at?: string
+        }
+        Update: {
+          id?: string
+          user_id?: string
+          account_id?: string | null
+          category_id?: string | null
+          payee_id?: string | null
+          name?: string
+          currency?: string
+          total_amount?: number
+          months?: number
+          cash_price?: number | null
+          purchased_on?: string
+          first_due_date?: string
+          paid_before?: number
+          closed_at?: string | null
+          created_at?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: 'emi_plans_account_id_fkey'
+            columns: ['account_id']
+            isOneToOne: false
+            referencedRelation: 'accounts'
+            referencedColumns: ['id']
+          },
+          {
+            foreignKeyName: 'emi_plans_category_id_fkey'
+            columns: ['category_id']
+            isOneToOne: false
+            referencedRelation: 'categories'
+            referencedColumns: ['id']
+          },
+          {
+            foreignKeyName: 'emi_plans_payee_id_fkey'
+            columns: ['payee_id']
+            isOneToOne: false
+            referencedRelation: 'payees'
             referencedColumns: ['id']
           },
         ]

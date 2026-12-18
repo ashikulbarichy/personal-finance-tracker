@@ -5,8 +5,13 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useUserPrefs } from '../../contexts/UserPrefsContext';
 import { useBudgets } from '../budgets/useBudgets';
 import { useMoneyPlan } from '../plan/useMoneyPlan';
+import { emiMoney, payEmi } from '../../lib/emi';
+import { emiLabel } from '../../lib/emiMath';
 import { formatMoney } from '../../lib/money';
-import { parseDay, recordRecurring, startOfToday } from '../../lib/recurring';
+import { nowInTZ } from '../../lib/dateUtils';
+import { parseDay, recordRecurring, startOfToday, toISODate } from '../../lib/recurring';
+import { usableCard } from '../emi/useEmiPlans';
+import { burst } from '../ui';
 import { loadStore, milestoneReached, saveStore, syncStore } from '../../lib/notifications';
 import type { Notice } from '../../lib/notifications';
 import type { Database } from '../../lib/database.types';
@@ -24,6 +29,8 @@ interface Ctx {
   markAllRead: () => void;
   /** Record a due recurring occurrence straight from the panel. */
   record: (recurringId: string) => Promise<string | null>;
+  /** Pay a plan's next month at the suggested amount, from its card. */
+  recordEmi: (planId: string) => Promise<string | null>;
 }
 
 const NotificationsCtx = createContext<Ctx | undefined>(undefined);
@@ -42,7 +49,7 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
   const monthly = useBudgets('monthly');
   const yearly = useBudgets('yearly');
   const plan = useMoneyPlan();
-  const { target: saveTarget, month: planMonth, investments } = plan;
+  const { target: saveTarget, month: planMonth, investments, emiPlans } = plan;
   const [recurring, setRecurring] = useState<Recurring[]>([]);
   const [loans, setLoans] = useState<Loan[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
@@ -114,6 +121,25 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
         body: `${lent ? `${l.lender_borrower} still owes you` : `You still owe ${l.lender_borrower}`} ${formatMoney(Number(l.current_balance), cur)}`,
         at: due.getTime(),
         href: `/loans/${l.id}`,
+      });
+    });
+
+    // One notice per plan, for the oldest unpaid month.
+    const todayISO = toISODate(today);
+    emiPlans.forEach((p) => {
+      const next = p.status.next;
+      if (!next || next.due > todayISO) return;
+      const due = parseDay(next.due);
+      const overdue = p.status.unpaid.filter((u) => u.number !== next.number && u.due < todayISO).length;
+      out.push({
+        id: `emi:${p.id}:${next.number}:${next.due}`,
+        kind: 'emi',
+        tone: next.due < todayISO ? 'warn' : 'info',
+        title: `${p.name} · ${emiLabel(next.number, p.months)} is due ${whenLabel(due, today)}`,
+        body: `To pay · ${emiMoney(next.amount, p.currency)}${overdue ? ` · ${overdue} more overdue` : ''}`,
+        at: due.getTime(),
+        href: `/emi/${p.id}`,
+        emiPlanId: usableCard(p) ? p.id : undefined,
       });
     });
 
@@ -199,7 +225,7 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
     });
 
     return out;
-  }, [recurring, loans, goals, monthly.budgets, yearly.budgets, defaultCurrency, saveTarget, planMonth, investments]);
+  }, [recurring, loans, goals, emiPlans, monthly.budgets, yearly.budgets, defaultCurrency, saveTarget, planMonth, investments]);
 
   // Keep first-seen times in sync with what currently applies.
   useEffect(() => {
@@ -238,6 +264,18 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
     return error;
   }, [recurring, user, defaultCurrency, timezone]);
 
+  const recordEmi = useCallback(async (planId: string) => {
+    const p = emiPlans.find((x) => x.id === planId);
+    const accountId = p && usableCard(p);
+    if (!p?.status.next || !accountId || !user) return 'Not found';
+    const { number, amount } = p.status.next;
+    const res = await payEmi({ userId: user.id, timezone, base: defaultCurrency }, p, {
+      number, amount, accountId, date: nowInTZ(timezone).slice(0, 10),
+    });
+    if (res.paidOff) burst();
+    return res.error;
+  }, [emiPlans, user, defaultCurrency, timezone]);
+
   const value = useMemo<Ctx>(() => ({
     items,
     unread: items.filter((n) => !n.read).length,
@@ -246,7 +284,8 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
     markRead,
     markAllRead,
     record,
-  }), [items, open, markRead, markAllRead, record]);
+    recordEmi,
+  }), [items, open, markRead, markAllRead, record, recordEmi]);
 
   return <NotificationsCtx.Provider value={value}>{children}</NotificationsCtx.Provider>;
 }

@@ -6,10 +6,12 @@ import { useUserPrefs } from '../contexts/UserPrefsContext';
 import { convertManual, loadManualRates } from '../lib/manualRates';
 import { amountIn, balanceDelta, type TxMoney } from '../lib/txMath';
 import { formatMoney } from '../lib/money';
-import { toISODate } from '../lib/recurring';
+import { parseDay, toISODate } from '../lib/recurring';
 import {
   Button, Field, IconButton, Input, Kpi, KpiStrip, ListSkeleton, Modal, PageHeader, Select, cx, useToast,
 } from '../components/ui';
+import { fetchEmiPlans, type EmiPlan } from '../components/emi/useEmiPlans';
+import { emiStatus } from '../lib/emiMath';
 import { isAssetKind, INVESTMENT_KINDS } from './Investments';
 import type { Database } from '../lib/database.types';
 
@@ -53,6 +55,8 @@ export function TaxSummary() {
   const [txns, setTxns] = useState<Tx[]>([]);
   const [cats, setCats] = useState<Record<string, string>>({});
   const [tax, setTax] = useState<TaxPayment[]>([]);
+  const [emiPlans, setEmiPlans] = useState<EmiPlan[]>([]);
+  const [emiError, setEmiError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [form, setForm] = useState({ kind: 'tds' as TaxPayment['kind'], description: '', amount: '', paid_on: toISODate(new Date()) });
 
@@ -79,7 +83,7 @@ export function TaxSummary() {
       }
       return all;
     };
-    const [tx, acc, ln, pay, v, c, t] = await Promise.all([
+    const [tx, acc, ln, pay, v, c, t, emi] = await Promise.all([
       fetchTx(),
       supabase.from('accounts').select('*').eq('user_id', user.id),
       supabase.from('loans').select('*, accounts(currency)').eq('user_id', user.id),
@@ -87,7 +91,10 @@ export function TaxSummary() {
       supabase.from('account_valuations').select('*').eq('user_id', user.id).order('as_of'),
       supabase.from('categories').select('id, name').eq('user_id', user.id),
       supabase.from('tax_payments').select('*').eq('user_id', user.id).eq('tax_year', yearLabel(year)).order('paid_on'),
+      fetchEmiPlans(user.id),
     ]);
+    setEmiError(emi.error);
+    if (!emi.error) setEmiPlans(emi.plans);
     setTxns(tx.map((x) => ({ ...x, amount: Number(x.amount) })));
     setAccounts(acc.data ?? []);
     setLoans((ln.data ?? []) as unknown as Loan[]);
@@ -184,6 +191,11 @@ export function TaxSummary() {
       if (bal <= 0.005) return;
       groups[l.type === 'lending' ? 'owed' : 'loan'].push({ name: l.name, detail: l.lender_borrower, cost: bal, value: bal });
     });
+    emiPlans.forEach((p) => {
+      if (parseDay(p.purchased_on) > asOf) return;
+      const left = conv(emiStatus(p, p.payments, asOf).left, p.currency);
+      if (left > 0.005) groups.loan.push({ name: p.name, detail: 'EMI', cost: left, value: left });
+    });
     const sum = (k: string, f: 'cost' | 'value') => groups[k].reduce((s, x) => s + x[f], 0);
     const assetsCost = ['cash', 'bank', 'invest', 'asset', 'owed'].reduce((s, k) => s + sum(k, 'cost'), 0);
     const assetsValue = ['cash', 'bank', 'invest', 'asset', 'owed'].reduce((s, k) => s + sum(k, 'value'), 0);
@@ -191,7 +203,7 @@ export function TaxSummary() {
 
     const taxPaid = tax.reduce((s, t) => s + Number(t.amount), 0);
     return { incomeRows, totalIncome, rebateRows, totalRebate, groups, sum, assetsCost, assetsValue, liabilities, taxPaid };
-  }, [txns, accounts, loans, payments, vals, cats, tax, cur, user?.id, year]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [txns, accounts, loans, payments, emiPlans, vals, cats, tax, cur, user?.id, year]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const addTax = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -260,6 +272,13 @@ export function TaxSummary() {
           <Button variant="secondary" onClick={() => window.print()} className="print:hidden"><Printer size={16} /> Print / PDF</Button>
         </>}
       />
+
+      {emiError && (
+        <div className="flex flex-wrap items-center gap-3 text-sm text-red-400" role="alert">
+          <span>Couldn’t load your EMI plans, so they may be missing from the liabilities: {emiError}</span>
+          <Button variant="secondary" size="sm" onClick={load}>Retry</Button>
+        </div>
+      )}
 
       <p className="border-l-2 border-line-strong pl-3 text-xs text-slate-400 max-w-3xl leading-relaxed print:hidden">
         Keel gathers the figures your return asks for — it doesn’t calculate your tax, because slabs and rebate rules change with each

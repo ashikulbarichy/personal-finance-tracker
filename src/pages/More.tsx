@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ChevronRight, LogOut, Moon, Sun, Wallet, Landmark, Repeat, Users, BarChart3, Tag, Coins, Settings, LineChart, Flag, Receipt } from 'lucide-react';
+import { ChevronRight, LogOut, Moon, Sun, Wallet, Landmark, Repeat, Users, BarChart3, Tag, Coins, Settings, LineChart, Flag, Receipt, CalendarClock } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
@@ -31,6 +31,7 @@ export function MorePage() {
       { path: '/accounts', label: 'Accounts', icon: Wallet, val: counts.accounts ? String(counts.accounts) : '' },
       { path: '/investments', label: 'Assets & investments', icon: LineChart },
       { path: '/loans', label: 'Loans', icon: Landmark },
+      { path: '/emi', label: 'EMI', icon: CalendarClock },
       { path: '/debt', label: 'Debt-free plan', icon: Flag },
       { path: '/tax', label: 'Tax summary', icon: Receipt },
       { path: '/recurring', label: 'Recurring', icon: Repeat, val: counts.recurring ? `${counts.recurring} set up` : '' },

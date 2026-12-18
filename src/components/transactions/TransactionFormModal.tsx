@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Trash2, Check, ChevronDown, Plus, Camera } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { X, Trash2, Check, ChevronDown, Plus, Camera, CalendarClock } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useUserPrefs } from '../../contexts/UserPrefsContext';
@@ -12,6 +13,7 @@ import { convertEntry, convertSplits, entryMoney, totalOf, transferMoney } from 
 import { compressImage, mediaPath, removeImages, signedUrl, uploadImage } from '../../lib/media';
 import { markFresh } from '../../lib/fresh';
 import { Button, IconButton, SegmentedControl, cx, fieldCls, labelCls, useToast } from '../ui';
+import { EmiFormModal, type EmiInitial } from '../emi/EmiFormModal';
 import type { Database } from '../../lib/database.types';
 
 const popCls = 'absolute z-[80] w-full mt-1 bg-app border border-line-strong shadow-ds-md p-1 max-h-[260px] overflow-auto';
@@ -334,8 +336,11 @@ export function TransactionFormModal({
   const [error, setError] = useState<string | null>(null);
   const [keepOpen, setKeepOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  /** Set while the EMI form is open instead of this one. */
+  const [emiInitial, setEmiInitial] = useState<EmiInitial | null>(null);
   const amountRef = useRef<HTMLInputElement>(null);
   const toast = useToast();
+  const navigate = useNavigate();
 
   /* ── Receipt photo: a new file to upload, or the saved one (path) ── */
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
@@ -362,15 +367,16 @@ export function TransactionFormModal({
   const clearReceipt = () => { setReceiptFile(null); setReceiptPreview(null); setReceiptRemoved(true); };
 
   /* Esc closes; focus the amount when a new form opens */
+  const emiOpen = emiInitial !== null; // it handles Esc itself, then comes back here
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || emiOpen) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', onKey);
     const t = window.setTimeout(() => {
       if (!editingTransaction && !editingTransfer && window.matchMedia('(min-width: 768px)').matches) amountRef.current?.focus();
     }, 60);
     return () => { window.removeEventListener('keydown', onKey); window.clearTimeout(t); };
-  }, [isOpen, onClose, editingTransaction, editingTransfer]);
+  }, [isOpen, emiOpen, onClose, editingTransaction, editingTransfer]);
 
   /* ── Currencies and rates ──
    * `entryCurrency` is what the amount is typed in; '' follows the account.
@@ -423,6 +429,7 @@ export function TransactionFormModal({
   useEffect(() => {
     if (!isOpen) return;
 
+    setEmiInitial(null);
     setEntryCurrency('');
     resetEntryRate();
     resetBaseRate();
@@ -484,6 +491,8 @@ export function TransactionFormModal({
       if (editingTransaction.payer_id) {
         setPayerId(editingTransaction.payer_id);
       }
+      // Split is hidden for an EMI payment, so it can't stay on from an earlier entry.
+      if (editingTransaction.emi_plan_id) { setIsSplit(false); setSplits([]); }
 
     } else {
       setFormData(blankForm());
@@ -820,6 +829,7 @@ export function TransactionFormModal({
   if (!isOpen) return null;
 
   const isEditing = !!(editingTransaction || editingTransfer);
+  const isEmi = !!editingTransaction?.emi_plan_id;
   const heading = editingTransfer ? 'Edit transfer' : editingTransaction ? 'Edit transaction' : 'New transaction';
   const currencyOptions = Array.from(new Set([accCurrency, base, ...enabledCurrencies, typedCurrency]));
   const unconvertedTransfer = !!editingTransfer && converts && !editingTransfer.toLeg.entry_rate;
@@ -835,7 +845,7 @@ export function TransactionFormModal({
     return formData.type === 'income' ? `${name} receives ${total}${parts}${inBase}` : `Total ${total} from ${name}${parts}${inBase}`;
   })();
   const splitMismatch = isSplit && !!formData.amount && Math.abs(splitTotal - Number(formData.amount)) > 0.001;
-  const accountItems = accounts.map((a) => ({ id: a.id, label: a.name, meta: a.currency || a.type.replace('_', ' ') }));
+  const accountItems = accounts.filter((a) => !isEmi || a.currency === editingTransaction?.currency).map((a) => ({ id: a.id, label: a.name, meta: a.currency || a.type.replace('_', ' ') }));
 
   const setType = (t: 'expense' | 'income' | 'transfer') => {
     setFormData((f) => ({ ...f, type: t }));
@@ -854,6 +864,24 @@ export function TransactionFormModal({
         className={fieldCls} />
     </div>
   );
+
+  if (emiInitial) {
+    return (
+      <EmiFormModal
+        initial={emiInitial}
+        onClose={() => setEmiInitial(null)}
+        onSaved={(id) => { setEmiInitial(null); onClose(); navigate(`/emi/${id}`); }}
+      />
+    );
+  }
+
+  const payByEmi = () => setEmiInitial({
+    name: formData.title.trim(),
+    cashPrice: accountAmount > 0 ? String(accountAmount) : '',
+    payee: payeeInput,
+    categoryId: formData.category_id,
+    accountId: formData.account_id,
+  });
 
   // Portalled to <body> (see Modal) and centred on the viewport on web.
   return createPortal(
@@ -878,17 +906,19 @@ export function TransactionFormModal({
           <IconButton bordered={false} onClick={onClose} aria-label="Close" className="w-8 h-8 -mr-1.5 md:order-last">
             <X size={18} />
           </IconButton>
-          <SegmentedControl
-            className="w-full md:w-auto"
-            stretch={false}
-            value={formData.type}
-            onChange={setType}
-            options={[
-              { value: 'expense', label: 'Expense' },
-              { value: 'income', label: 'Income' },
-              { value: 'transfer', label: 'Transfer' },
-            ]}
-          />
+          {!isEmi && (
+            <SegmentedControl
+              className="w-full md:w-auto"
+              stretch={false}
+              value={formData.type}
+              onChange={setType}
+              options={[
+                { value: 'expense', label: 'Expense' },
+                { value: 'income', label: 'Income' },
+                { value: 'transfer', label: 'Transfer' },
+              ]}
+            />
+          )}
         </div>
 
         {/* Body */}
@@ -1008,6 +1038,10 @@ export function TransactionFormModal({
             ) : dateField}
           </div>
 
+          {formData.type === 'expense' && !isSplit && !isEditing && (
+            <Button variant="secondary" size="sm" onClick={payByEmi} className="self-start"><CalendarClock size={14} />Pay by EMI</Button>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {formData.type === 'transfer' && dateField}
             <div className={formData.type === 'transfer' ? '' : 'sm:col-span-2'}>
@@ -1038,7 +1072,7 @@ export function TransactionFormModal({
               className="w-full flex items-center gap-2 h-10 text-left t-th hover:text-slate-100 transition-colors">
               <span className="flex-1">More options</span>
               <span className="normal-case tracking-normal font-normal text-xs text-slate-400 truncate">
-                {moreOpen ? '' : [converts && needsBase && `${accCurrency} to ${base} rate`, 'Timezone', formData.type !== 'transfer' && 'Split'].filter(Boolean).join(' · ')}
+                {moreOpen ? '' : [converts && needsBase && `${accCurrency} to ${base} rate`, 'Timezone', formData.type !== 'transfer' && !isEmi && 'Split'].filter(Boolean).join(' · ')}
               </span>
               <ChevronDown size={16} className={cx('transition-transform', moreOpen && 'rotate-180')} />
             </button>
@@ -1088,7 +1122,7 @@ export function TransactionFormModal({
                 {converts && needsBase && <RateField rate={baseRate} label={`${accCurrency} rate for reports`} />}
 
                 {/* Split */}
-                {formData.type !== 'transfer' && (
+                {formData.type !== 'transfer' && !isEmi && (
                   <label className="flex items-center gap-2 text-sm text-slate-100 cursor-pointer w-fit">
                     <input type="checkbox" checked={isSplit}
                       onChange={(e) => {

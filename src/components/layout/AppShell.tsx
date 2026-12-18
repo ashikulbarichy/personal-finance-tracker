@@ -87,7 +87,7 @@ export function AppShell() {
   // New page starts at the top.
   useEffect(() => { document.getElementById('app-main')?.scrollTo({ top: 0 }); }, [path]);
   const isSub = !PHONE_ROOTS.includes(path);
-  const backTo = path.startsWith('/accounts/') ? '/accounts' : path.startsWith('/loans/') ? '/loans' : '/more';
+  const backTo = path.startsWith('/accounts/') ? '/accounts' : path.startsWith('/loans/') ? '/loans' : path.startsWith('/emi/') ? '/emi' : '/more';
   const backLabel = backTo === '/more' ? 'More' : titleFor(backTo);
 
   const tab = (to: string, label: string, Icon: React.ElementType, also: string[] = []) => {
@@ -199,7 +199,7 @@ export function AppShell() {
           </button>
         </div>
         {tab('/plan', 'Plan', Target, ['/goals'])}
-        {tab('/more', 'More', MoreHorizontal, ['/accounts', '/investments', '/debt', '/tax', '/loans', '/recurring', '/payees', '/reports', '/categories', '/currencies', '/settings'])}
+        {tab('/more', 'More', MoreHorizontal, ['/accounts', '/investments', '/debt', '/tax', '/loans', '/emi', '/recurring', '/payees', '/reports', '/categories', '/currencies', '/settings'])}
       </nav>
 
       <CommandPalette open={palette} onClose={() => setPalette(false)} onNewTransaction={(t) => setForm(t ?? 'expense')} />

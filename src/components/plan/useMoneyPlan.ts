@@ -18,7 +18,9 @@
  *    change → a recap + restart prompt at the start of each month.
  *
  * Money moved by loan payments (borrowing or repaying) is left out of
- * income/spending here — it's debt, not earnings or living costs.
+ * income/spending here — it's debt, not earnings or living costs. EMI
+ * payments are the opposite: they are spending, and only what is left counts
+ * as debt, so they stay out of `future` (pay yourself first).
  * ========================================================================= */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toISODate } from '../../lib/recurring';
@@ -27,6 +29,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useUserPrefs } from '../../contexts/UserPrefsContext';
 import { convertManual, loadManualRates } from '../../lib/manualRates';
 import { amountIn, chargeIn, totalIn, type TxMoney } from '../../lib/txMath';
+import { fetchEmiPlans, type EmiPlan } from '../emi/useEmiPlans';
 import type { Database } from '../../lib/database.types';
 
 type Account = Database['public']['Tables']['accounts']['Row'];
@@ -47,11 +50,11 @@ const CARD_TYPES = new Set<Account['type']>(['credit_card', 'virtual_card']);
 
 export interface Debt {
   id: string;
-  kind: 'loan' | 'card';
+  kind: 'loan' | 'card' | 'emi';
   name: string;
   who: string;
   balance: number;      // owed now (default currency)
-  original: number;     // borrowed (loans) — equals balance for cards
+  original: number;     // borrowed (loans) or total payment (EMI) — equals balance for cards
   href: string;
   dueDate: string | null;
 }
@@ -67,12 +70,14 @@ export function useMoneyPlan() {
   const [loading, setLoading] = useState(true);
   const [ratesVer, setRatesVer] = useState(0);
   const [history, setHistory] = useState<Snapshot[]>([]);
+  const [emiPlans, setEmiPlans] = useState<EmiPlan[]>([]);
+  const [emiError, setEmiError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!user) { setLoading(false); return; }
     const now = new Date();
     const from = new Date(now.getFullYear(), now.getMonth() - 3, 1);
-    const [acc, ln, pay, tx, prof, snaps] = await Promise.all([
+    const [acc, ln, pay, tx, prof, snaps, emi] = await Promise.all([
       supabase.from('accounts').select('*').eq('user_id', user.id).eq('is_active', true),
       supabase.from('loans').select('*, accounts(currency)').eq('user_id', user.id),
       supabase.from('loan_payments').select('*').eq('user_id', user.id).gte('payment_date', from.toISOString()),
@@ -82,7 +87,10 @@ export function useMoneyPlan() {
       supabase.from('profiles').select('*').eq('id', user.id).maybeSingle(),
       supabase.from('net_worth_snapshots').select('*').eq('user_id', user.id)
         .gte('month', toISODate(new Date(now.getFullYear(), now.getMonth() - 23, 1))).order('month'),
+      fetchEmiPlans(user.id),
     ]);
+    setEmiError(emi.error);
+    if (!emi.error) setEmiPlans(emi.plans); // otherwise keep the last good list
     setHistory(snaps.data ?? []);
     setAccounts(acc.data ?? []);
     setLoans((ln.data ?? []) as unknown as Loan[]);
@@ -138,7 +146,9 @@ export function useMoneyPlan() {
     const activeLoans = loans.filter((l) => l.is_active && Number(l.current_balance) > 0);
     const owedLoans = activeLoans.filter((l) => l.type === 'borrowing').reduce((s, l) => s + conv(l.current_balance, loanCur(l)), 0);
     const lent = activeLoans.filter((l) => l.type === 'lending').reduce((s, l) => s + conv(l.current_balance, loanCur(l)), 0);
-    const owe = owedLoans + cardDebt;
+    const openEmis = emiPlans.filter((p) => !p.status.finished);
+    const owedEmi = openEmis.reduce((s, p) => s + conv(p.status.left, p.currency), 0);
+    const owe = owedLoans + cardDebt + owedEmi;
     const netWorth = cash + investValue + lent - owe;
 
     /* ── This month / last month cash flow ── */
@@ -193,12 +203,18 @@ export function useMoneyPlan() {
         balance: -conv(a.balance, a.currency), original: -conv(a.balance, a.currency),
         href: `/accounts/${a.id}`, dueDate: null,
       })),
+      ...openEmis.map((p) => ({
+        id: p.id, kind: 'emi' as const, name: p.name, who: p.card ? `EMI · ${p.card.name}` : 'EMI',
+        balance: conv(p.status.left, p.currency), original: conv(p.total_amount, p.currency),
+        href: `/emi/${p.id}`, dueDate: p.status.next?.due ?? null,
+      })),
     ].sort((a, b) => a.balance - b.balance);
     const paidOff = loans.filter((l) => l.type === 'borrowing')
-      .reduce((s, l) => s + Math.max(0, conv(l.principal_amount, loanCur(l)) - conv(l.current_balance, loanCur(l))), 0);
+      .reduce((s, l) => s + Math.max(0, conv(l.principal_amount, loanCur(l)) - conv(l.current_balance, loanCur(l))), 0)
+      + emiPlans.reduce((s, p) => s + conv(p.status.paid, p.currency), 0);
     const debtProgress = paidOff + owe > 0 ? (paidOff / (paidOff + owe)) * 100 : 0;
 
-    // Pace = borrowing repayments over the last ~3 months (+ this month so far).
+    // Pace = borrowing repayments and EMI payments over the last ~3 months (+ this month so far).
     const loanOf = new Map(loans.map((l) => [l.id, l]));
     const since = new Date(y, m - 3, 1);
     const repaidRecent = payments.reduce((s, p) => {
@@ -206,8 +222,10 @@ export function useMoneyPlan() {
       if (!l || l.type !== 'borrowing' || p.payment_type !== 'repayment' || new Date(p.payment_date) < since) return s;
       return s + conv(p.amount, loanCur(l));
     }, 0);
+    const emiRecent = emiPlans.reduce((sum, p) => sum + p.payments.reduce((s, x) => (
+      (x.emi_number ?? 0) > 0 && new Date(x.transaction_date) >= since ? s + conv(x.amount, p.currency) : s), 0), 0);
     const monthsSpan = 3 + now.getDate() / daysInMonth;
-    const monthlyRepay = repaidRecent / monthsSpan;
+    const monthlyRepay = (repaidRecent + emiRecent) / monthsSpan;
     const monthsToFree = owe > 0 && monthlyRepay > 0 ? Math.ceil(owe / monthlyRepay) : null;
     const debtFreeDate = monthsToFree != null ? new Date(y, m + monthsToFree, 1) : null;
 
@@ -221,12 +239,13 @@ export function useMoneyPlan() {
       debts, paidOff, debtProgress, monthlyRepay, monthsToFree, debtFreeDate,
       freshStart: now.getDate() <= 3,
     };
-  }, [accounts, loans, payments, txns, target, cur, user?.id, ratesVer]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [accounts, loans, payments, emiPlans, txns, target, cur, user?.id, ratesVer]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* Net worth history: keep this month's snapshot current (the last write in
    * a month becomes its month-end value). Only once there's something to track. */
   useEffect(() => {
-    if (loading || !user || (accounts.length === 0 && loans.length === 0)) return;
+    // Without the EMI plans the net worth would be too high, so don't record it.
+    if (loading || emiError || !user || (accounts.length === 0 && loans.length === 0)) return;
     const now = new Date();
     const month = toISODate(new Date(now.getFullYear(), now.getMonth(), 1));
     const assets = Math.round((plan.cash + plan.investValue + plan.lent) * 100) / 100;
@@ -241,7 +260,7 @@ export function useMoneyPlan() {
       if (error) { lastSnapshot.delete(key); return; }
       setHistory((h) => [...h.filter((x) => x.month !== month), row].sort((a, b) => (a.month < b.month ? -1 : 1)));
     });
-  }, [loading, user, accounts.length, loans.length, plan.cash, plan.investValue, plan.lent, plan.owe, plan.cur]);
+  }, [loading, emiError, user, accounts.length, loans.length, plan.cash, plan.investValue, plan.lent, plan.owe, plan.cur]);
 
-  return { ...plan, target, setTarget, loading, reload: load, history };
+  return { ...plan, emiPlans, emiError, target, setTarget, loading, reload: load, history };
 }

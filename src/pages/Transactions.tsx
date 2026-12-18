@@ -4,7 +4,7 @@ import { isFresh } from '../lib/fresh';
 import { removeImages, signedUrl } from '../lib/media';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  ArrowLeftRight, Check, ChevronLeft, ChevronDown, ChevronUp, Copy, Download, Paperclip, Pencil, Plus, Repeat, Search, Tag, Trash2, X,
+  ArrowLeftRight, CalendarClock, Check, ChevronLeft, ChevronDown, ChevronUp, Copy, Download, Paperclip, Pencil, Plus, Repeat, Search, Tag, Trash2, X,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
@@ -13,6 +13,7 @@ import type { Database } from '../lib/database.types';
 import { TransactionFormModal } from '../components/transactions/TransactionFormModal';
 import { Avatar, Button, Drawer, EmptyState, IconButton, PageHeader, SearchInput, Skeleton, Tabs, cx, fieldCls, labelCls, useToast } from '../components/ui';
 import { formatMoney } from '../lib/money';
+import { emiLabel, emiPart } from '../lib/emiMath';
 import { loadManualRates } from '../lib/manualRates';
 import { chargeIn, reportRate, totalIn, totalOf } from '../lib/txMath';
 
@@ -22,6 +23,7 @@ type Account = Database['public']['Tables']['accounts']['Row'];
 type Category = Database['public']['Tables']['categories']['Row'];
 type Payee = Database['public']['Tables']['payees']['Row'];
 type Recurring = { id: string; name: string; account_id: string; frequency: string; is_active: boolean };
+type EmiPlanName = { id: string; name: string; months: number };
 type Kind = 'expense' | 'income' | 'transfer';
 type DateFilter = 'month' | '7d';
 
@@ -41,6 +43,7 @@ interface Item {
   accountName: string;
   toAccountName?: string;
   recurring?: Recurring;
+  emi?: { plan: EmiPlanName; label: string; part: string };
   haystack: string;
 }
 
@@ -82,6 +85,7 @@ export function Transactions() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [payees, setPayees] = useState<Payee[]>([]);
   const [recurring, setRecurring] = useState<Recurring[]>([]);
+  const [emiPlans, setEmiPlans] = useState<EmiPlanName[]>([]);
   const [loading, setLoading] = useState(true);
 
   /* ── Edit modal (existing full form) ── */
@@ -102,20 +106,23 @@ export function Transactions() {
 
   const loadData = useCallback(async () => {
     if (!user) { setLoading(false); return; }
-    const [txRes, accRes, catRes, payeesRes, recRes] = await Promise.all([
+    const [txRes, accRes, catRes, payeesRes, recRes, emiRes] = await Promise.all([
       supabase.from('transactions').select('*').eq('user_id', user.id).order('transaction_date', { ascending: false }),
       supabase.from('accounts').select('*').eq('user_id', user.id),
       supabase.from('categories').select('*').eq('user_id', user.id).order('name'),
       supabase.from('payees').select('*').eq('user_id', user.id).order('name'),
       supabase.from('recurring_transactions').select('id, name, account_id, frequency, is_active').eq('user_id', user.id),
+      supabase.from('emi_plans').select('id, name, months').eq('user_id', user.id),
     ]);
     if (txRes.data) setRawTx(txRes.data as Tx[]);
     if (accRes.data) setAccounts(accRes.data);
     if (catRes.data) setCategories(catRes.data);
     if (payeesRes.data) setPayees(payeesRes.data);
     if (recRes.data) setRecurring(recRes.data as Recurring[]);
+    if (emiRes.data) setEmiPlans(emiRes.data);
+    else if (emiRes.error) toast.show(`Couldn't load EMI plans: ${emiRes.error.message}`);
     setLoading(false);
-  }, [user]);
+  }, [user]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { loadData(); }, [loadData]);
   useEffect(() => {
@@ -159,6 +166,7 @@ export function Transactions() {
     const accMap = new Map(accounts.map((a) => [a.id, a]));
     const catMap = new Map(categories.map((c) => [c.id, c]));
     const payeeMap = new Map(payees.map((p) => [p.id, p]));
+    const emiMap = new Map(emiPlans.map((p) => [p.id, p]));
     const recByName = new Map<string, Recurring>();
     recurring.filter((r) => r.is_active).forEach((r) => recByName.set(r.name.trim().toLowerCase(), r));
 
@@ -176,11 +184,15 @@ export function Transactions() {
       const cat = t.category_id ? catMap.get(t.category_id) : undefined;
       const accountName = accMap.get(t.account_id)?.name ?? '—';
       const rec = recByName.get((t.title || '').trim().toLowerCase()) ?? (pName ? recByName.get(pName.trim().toLowerCase()) : undefined);
+      const plan = t.emi_plan_id ? emiMap.get(t.emi_plan_id) : undefined;
+      const emi = plan && t.emi_number != null
+        ? { plan, label: emiLabel(t.emi_number, plan.months), part: emiPart(t.emi_number, plan.months) } : undefined;
       out.push({
         key: t.id, kind: t.type, tx: t, date: t.transaction_date, amount: totalOf(t), currency: t.currency,
         payee, sub, categoryId: cat ? cat.id : null, categoryName: t.is_adjustment ? 'Balance adjustment' : cat?.name ?? 'Uncategorized', accountName,
         recurring: rec && (rec.account_id === t.account_id || !rec.account_id) ? rec : undefined,
-        haystack: [payee, sub, t.title, t.description, t.notes, cat?.name, accountName].filter(Boolean).join(' ').toLowerCase(),
+        emi,
+        haystack: [payee, sub, t.title, t.description, t.notes, cat?.name, accountName, emi?.label, emi?.plan.name].filter(Boolean).join(' ').toLowerCase(),
       });
     };
     for (const [, legs] of pairs) {
@@ -199,7 +211,7 @@ export function Transactions() {
     singles.forEach(single);
     out.sort((x, y) => new Date(y.date).getTime() - new Date(x.date).getTime());
     return out;
-  }, [rawTx, accounts, categories, payees, recurring]);
+  }, [rawTx, accounts, categories, payees, recurring, emiPlans]);
 
   /* ── Filters (URL-backed so other pages can deep-link) ── */
   const setParam = useCallback((patch: Record<string, string | null>) => {
@@ -360,6 +372,8 @@ export function Transactions() {
       delete c.id; delete c.created_at; delete c.updated_at;
       c.transaction_date = now;
       c.loan_payment_id = null;
+      c.emi_plan_id = null;
+      c.emi_number = null;
       if (pair) c.transfer_pair_id = pair;
       return c as unknown as TxInsert;
     });
@@ -393,7 +407,7 @@ export function Transactions() {
       const s = String(v ?? '');
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
-    const head = ['Date', 'Type', 'Payee', 'Title', 'Category', 'Account', 'To account', 'Amount', 'Charge', 'Total', 'Currency', 'Original amount', 'Original currency', 'Rate', 'Note'];
+    const head = ['Date', 'Type', 'Payee', 'Title', 'Category', 'Account', 'To account', 'Amount', 'Charge', 'Total', 'Currency', 'Original amount', 'Original currency', 'Rate', 'Note', 'EMI plan', 'EMI payment'];
     const lines = filtered.map((it) => {
       const conv = it.toLeg ?? it.tx; // a transfer keeps its conversion on the receiving leg
       const sign = it.kind === 'expense' ? -1 : 1;
@@ -401,6 +415,7 @@ export function Transactions() {
       dayKey(it.date), kindLabel(it.kind), it.payee, it.tx.title ?? '', it.kind === 'transfer' ? '' : it.categoryId ? it.categoryName : '',
       it.accountName, it.toAccountName ?? '', sign * Number(it.tx.amount), Number(it.tx.charge_amount ?? 0) || '', sign * it.amount, it.currency,
       conv.original_amount ?? '', conv.original_currency ?? '', conv.entry_rate ?? conv.custom_rate ?? '', it.tx.notes || it.tx.description || '',
+      it.emi?.plan.name ?? '', it.emi?.part ?? '',
       ].map(esc).join(',');
     });
     const blob = new Blob([[head.join(','), ...lines].join('\n')], { type: 'text/csv;charset=utf-8' });
@@ -650,6 +665,7 @@ export function Transactions() {
                     <div className="min-w-0 flex flex-col leading-[1.3]">
                       <span className="text-sm font-semibold text-slate-100 flex items-center gap-1.5 min-w-0">
                         <span className="truncate">{it.payee}</span>
+                        {it.emi && <EmiTag label={it.emi.label} />}
                         {it.recurring && <span title="Recurring" className="text-slate-400 shrink-0"><Repeat size={12} /></span>}
                         {it.tx.receipt_path && <span title="Has a receipt" className="text-slate-400 shrink-0"><Paperclip size={12} /></span>}
                       </span>
@@ -762,6 +778,7 @@ export function Transactions() {
                   <div className="flex flex-col leading-[1.3] min-w-0">
                     <span className="text-[15px] font-semibold text-slate-100 truncate flex items-center gap-1.5">
                       <span className="truncate">{it.payee}</span>
+                      {it.emi && <EmiTag label={it.emi.label} />}
                       {it.recurring && <Repeat size={12} className="text-slate-400 shrink-0" />}
                     </span>
                     <span className={cx('text-xs truncate', it.kind !== 'transfer' && !it.categoryId && !it.tx.is_adjustment ? 'text-red-400' : 'text-slate-400')}>
@@ -859,11 +876,17 @@ export function Transactions() {
             onCategory={(id) => setCategory(openItem, id)}
             onNote={(n) => saveNote(openItem, n)}
             onRecurring={() => navigate('/recurring')}
+            onEmi={(id) => navigate(`/emi/${id}`)}
           />
         )}
       </Drawer>
     </>
   );
+}
+
+/* ─── "EMI 4/12" beside the payee ─── */
+function EmiTag({ label }: { label: string }) {
+  return <span className="shrink-0 text-[11px] font-semibold px-1.5 py-px border border-line-strong text-slate-300 no-mask">{label}</span>;
 }
 
 /* ─── Category tag in the web table ─── */
@@ -879,7 +902,7 @@ function CatTag({ it }: { it: Item }) {
 
 /* ─── Drawer body (web right panel / phone bottom sheet) ─── */
 function DetailBody({
-  it, longDate, defaultCurrency, converted, hasRate, accountCurrency, expenseCats, incomeCats, onCategory, onNote, onRecurring,
+  it, longDate, defaultCurrency, converted, hasRate, accountCurrency, expenseCats, incomeCats, onCategory, onNote, onRecurring, onEmi,
 }: {
   it: Item;
   longDate: string;
@@ -892,6 +915,7 @@ function DetailBody({
   onCategory: (id: string | null) => void;
   onNote: (note: string) => void;
   onRecurring: () => void;
+  onEmi: (planId: string) => void;
 }) {
   const [note, setNote] = useState(it.tx.notes ?? '');
   useEffect(() => { setNote(it.tx.notes ?? ''); }, [it.tx.notes]);
@@ -923,6 +947,12 @@ function DetailBody({
       {it.recurring && (
         <button type="button" onClick={onRecurring} className="flex items-center gap-2 text-[13px] text-slate-300 text-left hover:text-slate-100">
           <Repeat size={14} />Recurring {it.recurring.frequency} · linked to Recurring
+        </button>
+      )}
+
+      {it.emi && (
+        <button type="button" onClick={() => onEmi(it.emi!.plan.id)} className="flex items-center gap-2 text-[13px] text-blue-400 font-semibold text-left hover:underline">
+          <CalendarClock size={14} className="shrink-0" />{it.emi.label} · {it.emi.plan.name}
         </button>
       )}
 

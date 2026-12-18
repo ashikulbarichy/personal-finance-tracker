@@ -2,7 +2,7 @@
  * sidebar, the command palette, page titles and the phone "More" screen. */
 import {
   LayoutDashboard, BarChart3, ArrowLeftRight, Repeat, Users, Wallet, Landmark,
-  Target, Tag, Coins, Settings, LineChart, Flag, Receipt,
+  Target, Tag, Coins, Settings, LineChart, Flag, Receipt, CalendarClock,
 } from 'lucide-react';
 
 export type NavItem = { path: string; label: string; icon: React.ElementType };
@@ -22,6 +22,7 @@ export const NAV: NavGroup[] = [
     { path: '/accounts', label: 'Accounts', icon: Wallet },
     { path: '/investments', label: 'Assets & investments', icon: LineChart },
     { path: '/loans', label: 'Loans', icon: Landmark },
+    { path: '/emi', label: 'EMI', icon: CalendarClock },
   ] },
   { label: 'Planning', items: [
     { path: '/goals', label: 'Goals', icon: Target },
@@ -44,6 +45,7 @@ export const PAGE_TITLES: Record<string, string> = {
   '/payees': 'Payees',
   '/accounts': 'Accounts',
   '/loans': 'Loans',
+  '/emi': 'EMI',
   '/investments': 'Assets & investments',
   '/debt': 'Debt-free plan',
   '/tax': 'Tax summary',
@@ -59,6 +61,7 @@ export function titleFor(pathname: string): string {
   if (PAGE_TITLES[pathname]) return PAGE_TITLES[pathname];
   if (pathname.startsWith('/accounts/')) return 'Account';
   if (pathname.startsWith('/loans/')) return 'Loan';
+  if (pathname.startsWith('/emi/')) return 'EMI plan';
   return 'Keel';
 }
 

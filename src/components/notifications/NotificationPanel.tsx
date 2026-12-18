@@ -1,13 +1,13 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bell, CheckCheck, Landmark, PieChart, Repeat, Target } from 'lucide-react';
+import { Bell, CalendarClock, CheckCheck, Landmark, PieChart, Repeat, Target } from 'lucide-react';
 import { Button, Drawer, IconButton, cx, haptic, useToast } from '../ui';
 import { useNotifications } from './NotificationsContext';
-import type { NoticeKind, NoticeTone } from '../../lib/notifications';
+import type { Notice, NoticeKind, NoticeTone } from '../../lib/notifications';
 import { startOfToday } from '../../lib/recurring';
 
 const KIND_ICON: Record<NoticeKind, React.ElementType> = {
-  recurring: Repeat, loan: Landmark, budget: PieChart, goal: Target,
+  recurring: Repeat, loan: Landmark, budget: PieChart, goal: Target, emi: CalendarClock,
 };
 const TONE: Record<NoticeTone, string> = {
   info: 'bg-blue-100 text-blue-600 dark:text-blue-400',
@@ -46,7 +46,7 @@ export function NotificationBell({ className, size = 16 }: { className?: string;
 
 /** Right-hand panel on web, bottom sheet on phone. */
 export function NotificationPanel() {
-  const { items, unread, open, setOpen, markRead, markAllRead, record } = useNotifications();
+  const { items, unread, open, setOpen, markRead, markAllRead, record, recordEmi } = useNotifications();
   const navigate = useNavigate();
   const toast = useToast();
   const [busy, setBusy] = useState<string | null>(null);
@@ -57,9 +57,10 @@ export function NotificationPanel() {
     { label: 'Earlier', list: items.filter((n) => n.at < today) },
   ].filter((g) => g.list.length);
 
-  const onRecord = async (id: string, recurringId: string, title: string) => {
+  const onRecord = async ({ id, recurringId, emiPlanId, title }: Notice) => {
+    if (busy) return;
     setBusy(id);
-    const err = await record(recurringId);
+    const err = emiPlanId ? await recordEmi(emiPlanId) : await record(recurringId!);
     setBusy(null);
     if (err) { toast.show(`Couldn't record: ${err}`); return; }
     markRead(id);
@@ -107,13 +108,13 @@ export function NotificationPanel() {
                         <span className="text-[11px] text-slate-400 shrink-0">{ago(n.at)}</span>
                       </div>
                       <div className="text-[13px] text-slate-400 mt-0.5 tabular-nums">{n.body}</div>
-                      {n.recurringId && !n.read && (
+                      {(n.recurringId ? !n.read : n.emiPlanId) && (
                         <Button
                           size="sm"
                           variant="secondary"
                           className="mt-2"
-                          disabled={busy === n.id}
-                          onClick={(e) => { e.stopPropagation(); onRecord(n.id, n.recurringId!, n.title); }}
+                          disabled={!!busy}
+                          onClick={(e) => { e.stopPropagation(); onRecord(n); }}
                         >
                           {busy === n.id ? 'Recording…' : 'Record now'}
                         </Button>

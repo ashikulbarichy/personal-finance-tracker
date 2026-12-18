@@ -9,6 +9,8 @@ import { RecurringTransactions } from './pages/RecurringTransactions';
 import { SavingsGoals } from './pages/SavingsGoals';
 import { Loans } from './pages/Loans';
 import { LoanDetails } from './pages/LoanDetails';
+import { Emi } from './pages/Emi';
+import { EmiDetails } from './pages/EmiDetails';
 import { Payees } from './pages/Payees';
 import { Categories } from './pages/Categories';
 import { Reports } from './pages/Reports';
@@ -118,6 +120,8 @@ function App() {
               <Route path="/accounts/:id" element={<AccountDetails />} />
               <Route path="/loans" element={<Loans />} />
               <Route path="/loans/:id" element={<LoanDetails />} />
+              <Route path="/emi" element={<Emi />} />
+              <Route path="/emi/:id" element={<EmiDetails />} />
 
               {/* Planning */}
               <Route path="/goals" element={<SavingsGoals />} />

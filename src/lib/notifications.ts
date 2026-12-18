@@ -3,7 +3,7 @@
  * per device, in localStorage. Each id encodes the occurrence it's about (e.g.
  * a recurring rule's due date), so the next occurrence is a fresh, unread item. */
 
-export type NoticeKind = 'recurring' | 'loan' | 'budget' | 'goal';
+export type NoticeKind = 'recurring' | 'loan' | 'budget' | 'goal' | 'emi';
 export type NoticeTone = 'info' | 'warn' | 'danger' | 'good';
 
 export interface Notice {
@@ -17,6 +17,8 @@ export interface Notice {
   href: string;
   /** Recurring rule id — enables the inline "Record" button. */
   recurringId?: string;
+  /** EMI plan id — same button, when the plan's card can still pay. */
+  emiPlanId?: string;
 }
 
 export const MILESTONES = [25, 50, 75, 100] as const;

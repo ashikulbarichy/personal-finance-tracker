@@ -8,6 +8,7 @@ import { usePrivacy } from '../contexts/PrivacyContext';
 import { useTheme, type ThemeMode } from '../contexts/ThemeContext';
 import { AlertCircle, Check, ChevronRight, Download, Eye, EyeOff, RefreshCw } from 'lucide-react';
 import { TIMEZONE_OPTIONS } from '../lib/dateUtils';
+import { emiPart } from '../lib/emiMath';
 import { totalOf, type TxMoney } from '../lib/txMath';
 import { canInstall, isStandalone, onInstallAvailability, promptInstall } from '../lib/pwa';
 import { ProfilePhoto } from '../components/settings/ProfilePhoto';
@@ -212,7 +213,7 @@ export function SettingsPage() {
     for (let from = 0; ; from += page) {
       const { data, error } = await supabase
         .from('transactions')
-        .select('transaction_date, title, type, amount, charge_amount, currency, original_amount, original_currency, entry_rate, custom_rate, description, notes, accounts(name), categories(name)')
+        .select('transaction_date, title, type, amount, charge_amount, currency, original_amount, original_currency, entry_rate, custom_rate, description, notes, emi_number, accounts(name), categories(name), emi_plans(name, months)')
         .eq('user_id', user.id)
         .order('transaction_date', { ascending: false })
         .range(from, from + page - 1);
@@ -220,14 +221,16 @@ export function SettingsPage() {
       rows.push(...((data ?? []) as unknown as Record<string, unknown>[]));
       if (!data || data.length < page) break;
     }
-    const header = ['Date', 'Title', 'Type', 'Amount', 'Charge', 'Total', 'Currency', 'Original amount', 'Original currency', 'Rate', 'Account', 'Category', 'Description', 'Notes'];
+    const header = ['Date', 'Title', 'Type', 'Amount', 'Charge', 'Total', 'Currency', 'Original amount', 'Original currency', 'Rate', 'Account', 'Category', 'Description', 'Notes', 'EMI plan', 'EMI payment'];
     const lines = rows.map((r) => {
       const acct = r.accounts as { name?: string } | null;
       const cat = r.categories as { name?: string } | null;
+      const emi = r.emi_plans as { name: string; months: number } | null;
       return [
         r.transaction_date, r.title, r.type, r.amount, r.charge_amount, totalOf(r as unknown as TxMoney), r.currency,
         r.original_amount, r.original_currency, r.entry_rate ?? r.custom_rate,
         acct?.name ?? '', cat?.name ?? '', r.description, r.notes,
+        emi?.name ?? '', emi && r.emi_number != null ? emiPart(Number(r.emi_number), emi.months) : '',
       ].map(csvCell).join(',');
     });
     const blob = new Blob(['﻿' + [header.join(','), ...lines].join('\r\n')], { type: 'text/csv;charset=utf-8' });
